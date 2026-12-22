@@ -137,7 +137,9 @@ b11_query_strip() ->
     {200, _} = req(post, "/cell/agent/b11/message?src=test", bearer(),
                    "{\"message\":\"hi\"}"),
     {200, _} = req(get, "/cell/agent/b11/state?offset=0&limit=5",
-                   bearer(), ""), ok.
+                   bearer(), ""),
+    {200, _} = req(get, "/health?x=1", [], ""),
+    {200, _} = req(get, "/metrics?x=1", bearer(), ""), ok.
 b12_content_length() ->
     Bad = raw(<<"POST /cell/agent/b12/message HTTP/1.1\r\nHost: x\r\n"
                 "Authorization: Bearer v10-secret\r\n"

@@ -144,17 +144,24 @@ status_text(_) -> "Status".
 
 json(Code, Map) -> {Code, <<"application/json">>, nestd_json:encode(Map)}.
 
-route(<<"GET">>, Path, _, _) when Path =:= <<"/health">>;
-                                   Path =:= <<"/.well-known/nestd/health">> ->
+route(<<"GET">>, Path0, Headers, Body) ->
+    [Path | _] = binary:split(Path0, <<"?">>),
+    case Path of
+        <<"/health">> -> health_body();
+        <<"/.well-known/nestd/health">> -> health_body();
+        <<"/metrics">> ->
+            case data_auth(<<"GET">>, <<"/metrics">>, Headers, Body) of
+                {error, Resp} -> Resp;
+                ok -> metrics_body()
+            end;
+        _ -> route_general(<<"GET">>, Path0, Headers, Body)
+    end;
+route(Method, Path0, Headers, Body) -> route_general(Method, Path0, Headers, Body).
+health_body() ->
     json(200, #{status => <<"ok">>, service => <<"nestd">>,
                 version => <<"1.2.0">>,
-                node => list_to_binary(nestd_fleet:node_id())});
-route(<<"GET">>, <<"/metrics">>, Headers, Body) ->
-    case data_auth(<<"GET">>, <<"/metrics">>, Headers, Body) of
-        {error, Resp} -> Resp;
-        ok -> metrics_body()
-    end;
-route(Method, Path0, Headers, Body) ->
+                node => list_to_binary(nestd_fleet:node_id())}).
+route_general(Method, Path0, Headers, Body) ->
     [Path | _] = binary:split(Path0, <<"?">>),
     Segs = segments(Path),
     case lists:any(fun bad_segment/1, Segs) of

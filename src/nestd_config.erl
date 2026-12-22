@@ -41,12 +41,16 @@ get(Cfg, Key, Default) -> maps:get(Key, Cfg, Default).
 
 known_keys() ->
     ["http_port", "ws_port", "store_dir", "idle_ms", "lease_ttl_ms",
-     "assets_dir", "node_id", "max_body_bytes", "operator_secret", "rpc_bindings",
+     "assets_dir", "node_id", "max_body_bytes", "operator_secret", "data_token", "rpc_bindings",
      "bucket_endpoint", "bucket", "bucket_access", "bucket_secret",
      "bucket_region", "store_backend", "secret_store_key",
      "cell_state_backend", "peer_port", "peer_secret",
      "container_backend", "docker_socket", "podman_socket",
-     "container_image", "features"] ++
+     "container_image", "features",
+     "cell_history_cap", "max_connections", "http_rate_per_sec",
+     "http_max_inflight", "sqlite_pool_size", "queue_sync",
+     "data_auth", "kv_origin", "control_enabled",
+     "control_secret", "control_rotation_grace_ms"] ++
     ["features." ++ atom_to_list(F) || F <- nestd_features:known()].
 
 %% validate(Cfg[, ExtraKeys]) -> ok | {error, {unknown_keys, [K]}}

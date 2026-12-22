@@ -57,16 +57,31 @@ echo "repo=$REPO visibility=$VIS tag=$TAG dry_run=$DRY"
 
 # --- git init / commit ------------------------------------------
 [ -d .git ] || run git init -b main
-# Detached HEAD guard (v1.2.0): bundle checkouts land detached;
-# committing there loses the commit from main. Force onto main.
+# Refuse non-main (incl. detached HEAD): never silently move
+# HEAD or commit a release from the wrong branch.
 if [ -d .git ]; then
   BRANCH="$(git symbolic-ref --short -q HEAD || echo DETACHED)"
-  if [ "$BRANCH" != "main" ]; then
-    echo "note: on '$BRANCH', switching to main (checkout -B main)"
-    run git checkout -B main
+  [ "$BRANCH" = "main" ] || die "on branch '$BRANCH', not main; refusing to publish"
+fi
+# Allowlist staging only: secrets/runtime artifacts can never be
+# committed by publish (also covered by .gitignore).
+ALLOW=(src test scripts bench bin assets docs deploy .github
+       Makefile README.md CHANGELOG.md CONTEXT.md BUGS.md
+       COMPARISON.md PARITY.md BENCHMARK.md BENCHMARK-CMDS.md
+       EXTRAS.md FUTURE.md ISSUES.md RELEASE.md SOAK.md LICENSE
+       Dockerfile docker-compose.yml nestd.yml.example
+       .gitignore .dockerignore rebar.config)
+run git add -- "${ALLOW[@]}"
+if [ $DRY -eq 0 ]; then
+  DIRTY="$(git status --porcelain --untracked-files=normal | grep -v '^.. ' || true)"
+  UNSTAGED="$(git diff --name-only)"
+  UNTRACKED="$(git ls-files --others --exclude-standard)"
+  if [ -n "$UNSTAGED" ] || [ -n "$UNTRACKED" ]; then
+    echo "unstaged: $UNSTAGED" >&2
+    echo "untracked (not allowlisted/ignored): $UNTRACKED" >&2
+    die "dirty tree outside allowlist; clean or extend ALLOW deliberately"
   fi
 fi
-run git add . ':(exclude)erl_crash.dump' ':(exclude)*.dump'
 if [ $DRY -eq 1 ]; then
   echo "DRY-RUN: git commit -m \"$MSG\" (if changes staged)"
 elif ! git diff --cached --quiet; then
@@ -82,11 +97,28 @@ else
   run gh repo create "$REPO" "$VIS" --source=. --remote=origin --push
 fi
 
+# --- test before tag ---------------------------------------------
+if [ $DRY -eq 1 ]; then
+  echo "DRY-RUN: make test (before tagging)"
+else
+  make test || die "make test failed; not tagging"
+fi
+
 # --- tag + release ----------------------------------------------
+# Existing local/remote tag must point at HEAD exactly.
 if [ -d .git ] && git rev-parse "$TAG" >/dev/null 2>&1; then
-  echo "tag $TAG exists locally"
+  TAG_SHA="$(git rev-list -n 1 "$TAG")"
+  HEAD_SHA="$(git rev-parse HEAD)"
+  [ "$TAG_SHA" = "$HEAD_SHA" ] || die "local tag $TAG at $TAG_SHA != HEAD $HEAD_SHA"
+  echo "tag $TAG exists locally at HEAD"
 else
   run git tag -a "$TAG" -m "nestd $VSN"
+fi
+if [ $DRY -eq 0 ] && git remote get-url origin >/dev/null 2>&1; then
+  REMOTE_TAG="$(git ls-remote --tags origin "refs/tags/$TAG^{}" | awk '{print $1}')"
+  if [ -n "$REMOTE_TAG" ] && [ "$REMOTE_TAG" != "$(git rev-parse HEAD)" ]; then
+    die "remote tag $TAG at $REMOTE_TAG != HEAD; refusing to move it"
+  fi
 fi
 run git push origin "$TAG"
 

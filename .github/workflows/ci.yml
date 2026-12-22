@@ -60,6 +60,9 @@ jobs:
 
       # Full suite: nestd_tests, v2, v3, v4a, v4b, v4c, v4d,
       # conformance, v5a, v5b, v6, parity (see Makefile test).
+      - name: make check (warnings)
+        run: make check
+
       - name: make test
         run: make test
 
@@ -76,15 +79,28 @@ jobs:
       - name: test all cmds
         run: NESTD_SKIP_BUILD=1 bash scripts/test-cmds.sh
 
-      - name: compose config validate
+      - name: compose config validate (dummy secrets)
+        env:
+          NESTD_OPERATOR_SECRET: ci-operator-secret-0123456789
+          NESTD_DATA_TOKEN: ci-data-token-0123456789abcdef
+          NESTD_BUCKET_SECRET: ci-bucket-secret-0123456789
         run: docker compose config --quiet
 
+      - name: docker build
+        run: docker build -t nestd:ci .
+
+  # Required, separate job: real Docker daemon proof. Fails if
+  # the runner has no docker socket (no silent skip).
+  verify-docker:
+    name: verify-docker (required)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "26"
       - name: verify-docker (real daemon on runner)
-        continue-on-error: true
-        timeout-minutes: 10
         run: |
-          if [ -S /var/run/docker.sock ]; then
-            RUNTIME=docker bash scripts/verify-docker.sh
-          else
-            echo "SKIP no docker socket on runner"
-          fi
+          test -S /var/run/docker.sock
+          RUNTIME=docker bash scripts/verify-docker.sh

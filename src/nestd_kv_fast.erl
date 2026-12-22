@@ -73,7 +73,10 @@ handle_call(_, _From, S) -> {reply, ok, S}.
 handle_cast(_, S) -> {noreply, S}.
 handle_info(_, S) -> {noreply, S}.
 
-%% Entry: {{Ns, K}, Value, ExpMs | infinity, dirty | clean}.
+%% Entry: {{Ns, K}, Value, ExpMs | infinity, dirty | clean, Gen}.
+%% Gen is a per-entry generation: flush/delete only evict the
+%% exact generation they read (CAS via ets:delete_object /
+%% select_replace), so a concurrent put/delete cannot be lost.
 %% For dirty entries ExpMs is the real TTL expiry; for clean
 %% entries it is the cache revalidation deadline.
 expiry(0) -> infinity;
@@ -81,17 +84,17 @@ expiry(TtlSec) -> erlang:system_time(millisecond) + TtlSec * 1000.
 
 put(Ns, K, V) -> put(Ns, K, V, 0).
 put(Ns, K, V, Ttl) ->
-    ets:insert(?TAB, {{Ns, K}, V, expiry(Ttl), dirty}), ok.
+    ets:insert(?TAB, {{Ns, K}, V, expiry(Ttl), dirty, gen()}), ok.
 
 put_sync(Ns, K, V) -> put_sync(Ns, K, V, 0).
 put_sync(Ns, K, V, Ttl) ->
     ok = nestd_kv:put(Ns, K, V, Ttl),
-    ets:insert(?TAB, {{Ns, K}, V, expiry(Ttl), clean}), ok.
+    ets:insert(?TAB, {{Ns, K}, V, expiry(Ttl), clean, gen()}), ok.
 
 %% put_many(Ns, [{K, V} | {K, V, TtlSec}]) -> ok (async, one
 %% ETS insert for the whole batch).
 put_many(Ns, Items) ->
-    ets:insert(?TAB, [{{Ns, K}, V, expiry(Ttl), dirty}
+    ets:insert(?TAB, [{{Ns, K}, V, expiry(Ttl), dirty, gen()}
                       || {K, V, Ttl} <- [norm(I) || I <- Items]]),
     ok.
 norm({K, V}) -> {K, V, 0};
@@ -100,12 +103,13 @@ norm({K, V, Ttl}) -> {K, V, Ttl}.
 get(Ns, K) ->
     Now = erlang:system_time(millisecond),
     case ets:lookup(?TAB, {Ns, K}) of
-        [{_, V, infinity, _State}] -> {ok, V};
-        [{_, V, Exp, _State}] when Exp > Now -> {ok, V};
-        [{_, _V, _Exp, dirty}] ->
-            ets:delete(?TAB, {Ns, K}), not_found;
-        [{_, _V, _Exp, clean}] ->
-            ets:delete(?TAB, {Ns, K}), fetch(Ns, K, Now);
+        [{_, tombstone, _Exp, deleted, _G}] -> not_found;
+        [{_, V, infinity, _State, _G}] -> {ok, V};
+        [{_, V, Exp, _State, _G}] when Exp > Now -> {ok, V};
+        [{_, _V, _Exp, dirty, _G} = E] ->
+            ets:delete_object(?TAB, E), not_found;
+        [{_, _V, _Exp, clean, _G} = E] ->
+            ets:delete_object(?TAB, E), fetch(Ns, K, Now);
         [] -> fetch(Ns, K, Now)
     end.
 
@@ -114,8 +118,11 @@ fetch(Ns, K, Now) ->
         {ok, V} ->
             Window = application:get_env(nestd,
                                          kv_fast_revalidate_ms, 1000),
-            ets:insert(?TAB, {{Ns, K}, V, Now + Window, clean}),
-            {ok, V};
+            case ets:insert_new(?TAB, {{Ns, K}, V, Now + Window,
+                                       clean, gen()}) of
+                true -> {ok, V};
+                false -> get(Ns, K)
+            end;
         not_found -> not_found
     end.
 
@@ -123,10 +130,14 @@ fetch(Ns, K, Now) ->
 get_many(Ns, Ks) -> [{K, get(Ns, K)} || K <- Ks].
 
 delete(Ns, K) ->
-    ets:delete(?TAB, {Ns, K}),
+    %% Tombstone generation first: a flush that already read the
+    %% dirty entry cannot resurrect it after this delete (flush
+    %% re-checks generation before persisting, see flush/0).
+    ets:insert(?TAB, {{Ns, K}, tombstone, infinity, deleted, gen()}),
     nestd_kv:delete(Ns, K).
 
-invalidate(Ns, K) -> ets:delete(?TAB, {Ns, K}), ok.
+invalidate(Ns, K) ->
+    [ets:delete_object(?TAB, E) || E <- ets:lookup(?TAB, {Ns, K})], ok.
 
 %% flush() -> {ok, PersistedCount}: persist every dirty entry
 %% through nestd_kv, then evict it from ETS (next get
@@ -138,11 +149,11 @@ invalidate(Ns, K) -> ets:delete(?TAB, {Ns, K}), ok.
 %% dropped, never persisted.
 flush() ->
     Now = erlang:system_time(millisecond),
-    Dirty = ets:select(?TAB, [{{{'$1', '$2'}, '$3', '$4', dirty},
-                               [], [{{'$1', '$2', '$3', '$4'}}]}]),
+    Dirty = ets:select(?TAB, [{{{'$1', '$2'}, '$3', '$4', dirty, '$5'},
+                               [], [{{'$1', '$2', '$3', '$4', '$5'}}]}]),
     Persisted = lists:foldl(
-        fun({Ns, K, V, Exp}, Acc) ->
-            Entry = {{Ns, K}, V, Exp, dirty},
+        fun({Ns, K, V, Exp, Gen}, Acc) ->
+            Entry = {{Ns, K}, V, Exp, dirty, Gen},
             case Exp =/= infinity andalso Exp =< Now of
                 true ->
                     ets:delete_object(?TAB, Entry), Acc;
@@ -151,9 +162,16 @@ flush() ->
                               infinity -> 0;
                               _ -> max(1, (Exp - Now + 999) div 1000)
                           end,
-                    ok = nestd_kv:put(Ns, K, V, Ttl),
-                    ets:delete_object(?TAB, Entry),
-                    Acc + 1
+                    %% Generation CAS: only persist if this exact
+                    %% generation is still current (not deleted /
+                    %% overwritten since the select).
+                    case ets:lookup(?TAB, {Ns, K}) of
+                        [Entry] ->
+                            ok = nestd_kv:put(Ns, K, V, Ttl),
+                            ets:delete_object(?TAB, Entry),
+                            Acc + 1;
+                        _ -> Acc
+                    end
             end
         end, 0, Dirty),
     {ok, Persisted}.
@@ -163,4 +181,6 @@ clear() -> ets:delete_all_objects(?TAB), ok.
 stats() ->
     #{entries => ets:info(?TAB, size),
       dirty => ets:select_count(?TAB,
-                   [{{{'_', '_'}, '_', '_', dirty}, [], [true]}])}.
+                   [{{{'_', '_'}, '_', '_', dirty, '_'}, [], [true]}])}.
+
+gen() -> erlang:unique_integer([monotonic, positive]).

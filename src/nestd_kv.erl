@@ -26,9 +26,12 @@ put(Ns, K, V) -> put(Ns, K, V, 0).
 put(Ns, K, V, Ttl) ->
     Exp = case Ttl of 0 -> 0; _ -> erlang:system_time(second) + Ttl end,
     Ts = version_now(),
-    nestd_store:put(key(Ns, K), {V, Exp, Ts}),
-    nestd_kv_repl:notify({put, Ns, K, V, Exp, Ts}),
-    ok.
+    %% CAS LWW: a concurrent newer write/tombstone is never
+    %% clobbered by an older local put.
+    case apply_cas(key(Ns, K), {V, Exp, Ts}, Ts) of
+        applied -> nestd_kv_repl:notify({put, Ns, K, V, Exp, Ts}), ok;
+        {stale, _} -> ok
+    end.
 
 get(Ns, K) ->
     case entry(Ns, K) of
@@ -53,16 +56,18 @@ entry(Ns, K) ->
         {ok, _Ver, {tombstone, Ts}} -> {ok, tombstone, Ts};
         {ok, _Ver, {V, Exp, Ts}} -> {ok, {value, V, Exp}, Ts};
         {ok, _Ver, {V, Exp}} -> {ok, {value, V, Exp}, {0, 0, <<>>}};
-        not_found -> not_found
+        not_found -> not_found;
+        {error, _} = E -> E
     end.
 
-%% Local delete: hard-delete here, tombstone travels to replicas
-%% so a delayed older put cannot resurrect the key there.
+%% Local delete writes a tombstone (CAS LWW) here too: a delayed
+%% older put cannot resurrect the key locally or on replicas.
 delete(Ns, K) ->
     Ts = version_now(),
-    nestd_store:delete(key(Ns, K)),
-    nestd_kv_repl:notify({delete, Ns, K, Ts}),
-    ok.
+    case apply_cas(key(Ns, K), {tombstone, Ts}, Ts) of
+        applied -> nestd_kv_repl:notify({delete, Ns, K, Ts}), ok;
+        {stale, _} -> ok
+    end.
 
 %% apply_entry(Ns, K, {value, V, Exp} | {value, V} | tombstone, Ts)
 %%   -> applied | {stale, ExistingTs}
@@ -79,6 +84,7 @@ apply_entry(Ns, K, Entry, Ts) ->
 
 apply_cas(Key, Stored, Ts) ->
     case nestd_store:get(Key) of
+        {error, _} = E -> error(E);
         not_found ->
             case nestd_store:put_cas(Key, Stored, none) of
                 {ok, _} -> applied;

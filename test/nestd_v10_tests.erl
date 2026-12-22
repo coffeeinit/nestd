@@ -14,7 +14,7 @@ run() ->
     application:set_env(nestd, http_port, 18931, [{persistent,true}]),
     application:set_env(nestd, ws_port, 18932, [{persistent,true}]),
     application:set_env(nestd, data_auth, true, [{persistent,true}]),
-    os:putenv("NESTD_OPERATOR_SECRET", "v10-secret"),
+    os:putenv("NESTD_OPERATOR_SECRET", "v10-secret-0123456789"),
     _ = application:stop(nestd), timer:sleep(200),
     {ok, _} = application:ensure_all_started(nestd),
     {ok, _} = application:ensure_all_started(inets),
@@ -29,7 +29,7 @@ run() ->
     os:unsetenv("NESTD_OPERATOR_SECRET"),
     io:format("v10: ~p tests pass~n", [length(Tests)]), ok.
 
-bearer() -> [{"Authorization", "Bearer v10-secret"}].
+bearer() -> [{"Authorization", "Bearer v10-secret-0123456789"}].
 req(Method, Path, Hdrs, Body) ->
     Url = "http://127.0.0.1:18931" ++ Path,
     R = case Method of
@@ -49,7 +49,7 @@ b01_operator_no_auth() ->
     {401, _} = req(get, "/operator/status", [], ""),
     ok.
 b02_env_secret_loaded() ->
-    ?assertEqual(<<"v10-secret">>, nestd_auth:secret()),
+    ?assertEqual(<<"v10-secret-0123456789">>, nestd_auth:secret()),
     {200, _} = req(post, "/cell/agent/b02/message", bearer(),
                    "{\"message\":\"hi\"}"), ok.
 b03_data_auth_bind() ->
@@ -75,10 +75,10 @@ b05_ws_token_origin() ->
         gen_tcp:close(S), R end,
     NoTok = Handshake("/ws/agent/b05", ""),
     ?assertEqual(nomatch, binary:match(NoTok, <<"101">>)),
-    BadOrigin = Handshake("/ws/agent/b05?token=v10-secret",
+    BadOrigin = Handshake("/ws/agent/b05?token=v10-secret-0123456789",
                           "Origin: http://evil.example\r\n"),
     ?assertEqual(nomatch, binary:match(BadOrigin, <<"101">>)),
-    Good = Handshake("/ws/agent/b05?token=v10-secret",
+    Good = Handshake("/ws/agent/b05?token=v10-secret-0123456789",
                      "Origin: http://127.0.0.1:18932\r\n"),
     ?assert(binary:match(Good, <<"101">>) =/= nomatch), ok.
 b06_invalid_json() ->
@@ -127,11 +127,11 @@ b09_rate_backpressure_breaker() ->
     application:set_env(nestd, http_rate_per_sec, 1000),
     ?assert(lists:member(429, Codes)), ok.
 b10_dot_keys() ->
-    R1 = raw(<<"GET /kv/ns/.. HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer v10-secret\r\n\r\n">>),
+    R1 = raw(<<"GET /kv/ns/.. HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer v10-secret-0123456789\r\n\r\n">>),
     ?assert(binary:match(R1, <<"400">>) =/= nomatch),
-    R2 = raw(<<"GET /kv/ns/%2e%2e HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer v10-secret\r\n\r\n">>),
+    R2 = raw(<<"GET /kv/ns/%2e%2e HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer v10-secret-0123456789\r\n\r\n">>),
     ?assert(binary:match(R2, <<"400">>) =/= nomatch),
-    R3 = raw(<<"POST /cell/%2e/x/message HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer v10-secret\r\nContent-Length: 2\r\n\r\n{}">>),
+    R3 = raw(<<"POST /cell/%2e/x/message HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer v10-secret-0123456789\r\nContent-Length: 2\r\n\r\n{}">>),
     ?assert(binary:match(R3, <<"400">>) =/= nomatch), ok.
 b11_query_strip() ->
     {200, _} = req(post, "/cell/agent/b11/message?src=test", bearer(),
@@ -142,15 +142,15 @@ b11_query_strip() ->
     {200, _} = req(get, "/metrics?x=1", bearer(), ""), ok.
 b12_content_length() ->
     Bad = raw(<<"POST /cell/agent/b12/message HTTP/1.1\r\nHost: x\r\n"
-                "Authorization: Bearer v10-secret\r\n"
+                "Authorization: Bearer v10-secret-0123456789\r\n"
                 "Content-Length: abc\r\n\r\n{}">>),
     ?assert(binary:match(Bad, <<"400">>) =/= nomatch),
     Dup = raw(<<"POST /cell/agent/b12/message HTTP/1.1\r\nHost: x\r\n"
-                "Authorization: Bearer v10-secret\r\n"
+                "Authorization: Bearer v10-secret-0123456789\r\n"
                 "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}">>),
     ?assert(binary:match(Dup, <<"400">>) =/= nomatch),
     Neg = raw(<<"POST /cell/agent/b12/message HTTP/1.1\r\nHost: x\r\n"
-                "Authorization: Bearer v10-secret\r\n"
+                "Authorization: Bearer v10-secret-0123456789\r\n"
                 "Content-Length: -1\r\n\r\n">>),
     ?assert(binary:match(Neg, <<"400">>) =/= nomatch), ok.
 b13_unknown_cell_404() ->

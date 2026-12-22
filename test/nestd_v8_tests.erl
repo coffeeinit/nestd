@@ -33,7 +33,7 @@ run() ->
     io:format("v8: ~p tests pass~n", [length(Tests)]), ok.
 
 operator_cli() ->
-    {ok, <<"nestd 1.2.0">>} = nestd_cli:operator_dispatch(["version"]),
+    {ok, <<"nestd 1.2.1">>} = nestd_cli:operator_dispatch(["version"]),
     {ok, _} = nestd_cli:operator_dispatch(["kv","put","opns","k","v1"]),
     {ok, <<"v1">>} = nestd_cli:operator_dispatch(["kv","get","opns","k"]),
     {ok, CellOut} = nestd_cli:operator_dispatch(
@@ -53,7 +53,7 @@ operator_cli() ->
     {ok, {{_, 200, _}, _, Resp}} = httpc:request(
         post, {"http://127.0.0.1:18911/operator/cli", Hdrs,
                "application/json", Body}, [], []),
-    ?assert(binary:match(list_to_binary(Resp), <<"nestd 1.2.0">>) =/= nomatch),
+    ?assert(binary:match(list_to_binary(Resp), <<"nestd 1.2.1">>) =/= nomatch),
     ok.
 
 sql_append_cache() ->
@@ -117,4 +117,4 @@ ws_unmask() ->
     ok.
 
 version_120() ->
-    ?assertEqual({ok, "nestd 1.2.0"}, nestd_cli:dispatch(version)), ok.
+    ?assertEqual({ok, "nestd 1.2.1"}, nestd_cli:dispatch(version)), ok.

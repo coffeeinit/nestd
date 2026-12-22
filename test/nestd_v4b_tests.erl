@@ -604,6 +604,7 @@ fleet_fencing() ->
     ?assertEqual({error, no_owner},
                  nestd_fleet:write_state_guarded(Class, Id, 1, x)),
     {ok, 1} = nestd_fleet:claim_cell(Class, Id, "nodeA"),
+    application:set_env(nestd, node_id, "nodeA", [{persistent, true}]),
     {ok, Key1} = nestd_fleet:write_state_guarded(
                    Class, Id, 1, #{count => 1}),
     ?assert(string:find(Key1, "/epoch-1/state") =/= nomatch),
@@ -615,6 +616,7 @@ fleet_fencing() ->
     %% epoch-1 state carries to new owner (v1.2.0), stale 666 not.
     {ok, _} = nestd_fleet:force_expire_cell(Class, Id),
     {ok, 2} = nestd_fleet:claim_cell(Class, Id, "nodeB"),
+    application:set_env(nestd, node_id, "nodeB", [{persistent, true}]),
     ?assertEqual({error, {stale_epoch, 1, 2}},
                  nestd_fleet:write_state_guarded(
                    Class, Id, 1, #{count => 666})),

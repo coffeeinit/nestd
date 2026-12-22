@@ -42,11 +42,11 @@ request(Cfg, Method, Key, Body, ExtraHeaders) ->
     {ok, _} = application:ensure_all_started(inets),
     {ok, _} = application:ensure_all_started(ssl),
     Endpoint = maps:get(endpoint, Cfg), Bucket = maps:get(bucket, Cfg),
-    Url = Endpoint ++ "/" ++ Bucket ++ "/" ++ Key,
+    Url = Endpoint ++ "/" ++ Bucket ++ "/" ++ encode_key(Key),
     Host = host_of(Endpoint),
     DateTime = datetime_now(),
     Signed = sign(#{method => Method, host => Host,
-                    path => "/" ++ Bucket ++ "/" ++ Key, body => Body,
+                    path => "/" ++ Bucket ++ "/" ++ encode_key(Key), body => Body,
                     headers => [{"x-amz-date", DateTime},
                                 {"x-amz-content-sha256",
                                  hex(crypto:hash(sha256, Body))} | ExtraHeaders],
@@ -75,17 +75,15 @@ put_conditional(Cfg, Key, Body, Condition) ->
             end,
     case request(Cfg, "PUT", Key, Body, Extra) of
         {ok, Code, Headers, _} when Code >= 200, Code < 300 ->
-            %% SeaweedFS If-Match PUT returns no ETag header; fetch
-            %% it with HEAD so callers always get the new version.
+            %% Missing ETag = ambiguous: never HEAD-adopt a version
+            %% another writer may have just created. Backends must
+            %% return ETag on conditional PUT (diagnose proves it).
             case proplists:get_value("etag", Headers) of
-                undefined ->
-                    case head(Cfg, Key) of
-                        {ok, ETag} -> {applied, ETag};
-                        _ -> {applied, undefined}
-                    end;
+                undefined -> {error, ambiguous, missing_etag};
                 ETag -> {applied, ETag}
             end;
         {ok, 412, _, _} -> conflict;
+        {ok, 409, _, _} -> conflict;
         {ok, Code, _, _} -> {error, ambiguous, {http, Code}};
         {error, ambiguous, R} -> {error, ambiguous, R}
     end.
@@ -136,3 +134,9 @@ datetime_now() ->
     {{Y, Mo, D}, {H, Mi, S}} = calendar:universal_time(),
     lists:flatten(io_lib:format("~4..0w~2..0w~2..0wT~2..0w~2..0w~2..0wZ",
                                 [Y, Mo, D, H, Mi, S])).
+
+%% Percent-encode key segments (keep / separators): spaces, ?,
+%% #, %, non-ASCII etc. cannot break SigV4 canonical path or URL.
+encode_key(Key) ->
+    string:join([uri_string:quote(Seg)
+                 || Seg <- string:split(Key, "/", all)], "/").

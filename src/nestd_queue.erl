@@ -49,8 +49,18 @@ push(Q, Body) -> gen_server:call(?MODULE, {push, Q, Body}).
 %% push_batch(Q, [Body]) -> {ok, [Id]}: one log write for all.
 push_batch(Q, Bodies) -> gen_server:call(?MODULE, {push_batch, Q, Bodies}).
 pull(Q) -> pull(Q, ?DEFAULT_VISIBILITY_MS).
+pull(_Q, VisibilityMs)
+  when VisibilityMs =/= infinity,
+       (not is_integer(VisibilityMs) orelse VisibilityMs < 0) ->
+    {error, {invalid_visibility_ms, VisibilityMs}};
 pull(Q, VisibilityMs) -> gen_server:call(?MODULE, {pull, Q, VisibilityMs}).
 pull_batch(Q, N) -> pull_batch(Q, N, ?DEFAULT_VISIBILITY_MS).
+pull_batch(_Q, N, _VisibilityMs) when not is_integer(N); N =< 0 ->
+    {error, {invalid_pull_batch_n, N}};
+pull_batch(_Q, _N, VisibilityMs)
+  when VisibilityMs =/= infinity,
+       (not is_integer(VisibilityMs) orelse VisibilityMs < 0) ->
+    {error, {invalid_visibility_ms, VisibilityMs}};
 pull_batch(Q, N, VisibilityMs) ->
     gen_server:call(?MODULE, {pull_batch, Q, N, VisibilityMs}).
 ack(Q, Id) -> gen_server:call(?MODULE, {ack, Q, Id}).
@@ -68,6 +78,51 @@ sync() -> gen_server:call(?MODULE, sync).
 %%   dlq_n, next, min_dl}. Server state: #{queues, fd, dir, bytes}.
 init([]) ->
     Dir = nestd_store:dir(),
+    case acquire_file_lock(Dir) of
+        ok -> init_locked(Dir);
+        {error, {queue_locked, Pid}} ->
+            %% Second opener refused for queue ops, but the rest
+            %% of the app still boots (standalone CLI sharing a
+            %% daemon's store): ops return typed queue_locked.
+            {ok, #{queues => #{}, fd => none, dir => Dir,
+                   bytes => 0, locked => Pid}};
+        {error, _} = E -> {stop, E}
+    end.
+%% Second opener (another VM/process on same store) is refused:
+%% queues.lock holds the owner OS pid; a dead owner's lock is
+%% stolen, a live owner's is not.
+acquire_file_lock(Dir) ->
+    Lock = filename:join(Dir, "queues.lock"),
+    ok = filelib:ensure_dir(Lock),
+    case file:open(Lock, [write, exclusive, raw]) of
+        {ok, Fd} ->
+            ok = file:write(Fd, os:getpid()),
+            ok = file:sync(Fd), ok = file:close(Fd), ok;
+        {error, eexist} ->
+            case file:read_file(Lock) of
+                {ok, Bin} ->
+                    Pid = string:trim(binary_to_list(Bin)),
+                    case Pid =/= os:getpid() andalso
+                         filelib:is_dir("/proc/" ++ Pid) of
+                        true -> {error, {queue_locked, Pid}};
+                        false ->
+                            file:delete(Lock),
+                            acquire_file_lock(Dir)
+                    end;
+                _ -> {error, queue_locked}
+            end
+    end.
+release_file_lock(Dir) ->
+    Lock = filename:join(Dir, "queues.lock"),
+    case file:read_file(Lock) of
+        {ok, Bin} ->
+            case string:trim(binary_to_list(Bin)) =:= os:getpid() of
+                true -> file:delete(Lock), ok;
+                false -> ok
+            end;
+        _ -> ok
+    end.
+init_locked(Dir) ->
     Path = log_path(Dir),
     ok = filelib:ensure_dir(Path),
     {Queues0, Fd, Bytes} =
@@ -98,9 +153,13 @@ init([]) ->
 
 log_path(Dir) -> filename:join(Dir, "queues.log").
 
-terminate(_Reason, #{fd := Fd}) -> file:close(Fd), ok;
+terminate(_Reason, #{locked := _}) -> ok;
+terminate(_Reason, S = #{fd := Fd}) ->
+    file:close(Fd), release_file_lock(maps:get(dir, S, nestd_store:dir())), ok;
 terminate(_Reason, _S) -> ok.
 
+handle_call(_Req, _From, S = #{locked := Pid}) ->
+    {reply, {error, {queue_locked, Pid}}, S};
 handle_call(sync, _From, S = #{fd := Fd}) ->
     ok = file:sync(Fd), {reply, ok, S};
 handle_call({dlq, Q}, _From, S) ->
@@ -135,13 +194,18 @@ handle_call({pull_batch, Q, N, VisibilityMs}, _From, S0) ->
     {Batch, S} = pull_n(Q, N, VisibilityMs, S0),
     {reply, {ok, Batch}, S};
 handle_call({ack, Q, Id}, _From, S0) ->
-    {_QS, S} = reaped(Q, S0),
-    {reply, ok, commit({ack, Q, Id}, S)};
+    {QS, S} = reaped(Q, S0),
+    case known_id(QS, Id) of
+        false -> {reply, {error, unknown}, S};
+        true -> {reply, ok, commit({ack, Q, Id}, S)}
+    end;
 handle_call({ack_batch, Q, Ids}, _From, S0) ->
-    {_QS, S} = reaped(Q, S0),
-    case Ids of
-        [] -> {reply, ok, S};
-        _ -> {reply, ok, commit({ack_batch, Q, Ids}, S)}
+    {QS, S} = reaped(Q, S0),
+    Unknown = [Id || Id <- Ids, not known_id(QS, Id)],
+    case {Ids, Unknown} of
+        {[], _} -> {reply, ok, S};
+        {_, []} -> {reply, ok, commit({ack_batch, Q, Ids}, S)};
+        {_, _} -> {reply, {error, {unknown, Unknown}}, S}
     end;
 handle_call({nack, Q, Id}, _From, S0) ->
     {QS, S} = reaped(Q, S0),
@@ -179,9 +243,10 @@ pull_n(Q, N, VisibilityMs, S0) ->
 commit(Event, S0) ->
     S = ensure_dir(S0),
     Bytes = maps:get(bytes, S) + append_frame(maps:get(fd, S), Event),
-    case application:get_env(nestd, queue_sync, false) of
-        true -> ok = file:sync(maps:get(fd, S));
-        _ -> ok
+    %% fsync before reply by default (queue_sync=false opts out).
+    case application:get_env(nestd, queue_sync, true) of
+        false -> ok;
+        _ -> ok = file:sync(maps:get(fd, S))
     end,
     S2 = S#{queues := apply_event(Event, maps:get(queues, S)),
             bytes := Bytes},
@@ -232,8 +297,10 @@ parse_frames(<<Len:32, Crc:32, Rest/binary>>, Off, Acc)
     <<Bin:Len/binary, Tail/binary>> = Rest,
     case erlang:crc32(Bin) =:= Crc of
         true ->
-            parse_frames(Tail, Off + 8 + Len,
-                         [binary_to_term(Bin) | Acc]);
+            case (catch binary_to_term(Bin, [safe])) of
+                {'EXIT', _} -> {lists:reverse(Acc), Off};
+                Event -> parse_frames(Tail, Off + 8 + Len, [Event | Acc])
+            end;
         false -> {lists:reverse(Acc), Off}
     end;
 parse_frames(_Tail, Off, Acc) -> {lists:reverse(Acc), Off}.
@@ -292,6 +359,8 @@ ack_one(QS, Id) ->
         ready := {Front2, Back2},
         ready_n := maps:get(ready_n, QS) - Removed}.
 
+known_id(QS, Id) ->
+    maps:is_key(Id, maps:get(inflight, QS)) orelse in_ready(QS, Id).
 in_ready(QS, Id) ->
     {Front, Back} = maps:get(ready, QS),
     lists:any(fun({IId, _B, _A}) -> IId =:= Id end, Front ++ Back).

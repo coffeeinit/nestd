@@ -54,7 +54,14 @@ key_str({counter, Name}) when is_atom(Name) -> atom_to_binary(Name, utf8);
 key_str({counter, {Name, count}}) ->
     <<(atom_to_binary(Name, utf8))/binary, "_count">>;
 key_str({hist, Name, Bucket}) ->
-    <<(atom_to_binary(Name, utf8))/binary, "_", Bucket/binary>>.
+    <<(atom_to_binary(Name, utf8))/binary, "_", Bucket/binary>>;
+key_str({http_route, Route, Code}) ->
+    <<"http_route_", Route/binary, "_",
+      (integer_to_binary(Code))/binary>>;
+key_str({Name, count}) when is_atom(Name) ->
+    <<(atom_to_binary(Name, utf8))/binary, "_count">>;
+key_str(Other) ->
+    iolist_to_binary(io_lib:format("~p", [Other])).
 
 init([]) ->
     ets:new(?TAB, [named_table, public, set]),

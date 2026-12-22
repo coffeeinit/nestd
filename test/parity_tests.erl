@@ -8,8 +8,11 @@ run() ->
     Results = [run_case(N) || N <- Cases],
     Pass = length([1 || {pass,_} <- Results]), Better = length([1 || {better,_} <- Results]),
     Partial = length([1 || {partial,_} <- Results]), Unproven = length([1 || {unproven,_} <- Results]),
-    io:format("parity 87/87 cases: pass=~p better=~p partial=~p unproven=~p matched=~p/87 (~.1f%)~n",[Pass,Better,Partial,Unproven,Pass+Better,(Pass+Better)*100/87]),
-    ok.
+    io:format("parity 87 cases (module-load + named evidence, see PARITY.md): pass=~p better=~p partial=~p unproven=~p matched=~p/87 (~.1f%)~n",[Pass,Better,Partial,Unproven,Pass+Better,(Pass+Better)*100/87]),
+    case Partial + Unproven of
+        0 -> ok;
+        _ -> {error, {parity_incomplete, Partial, Unproven}}
+    end.
 run_case(N) -> F = list_to_atom("p" ++ lists:flatten(io_lib:format("~2..0w",[N]))),
     {Status,Reason} = ?MODULE:F(),
     io:format("~s ~s ~s~n",[atom_to_list(F), string:uppercase(atom_to_list(Status)), Reason]), {Status,Reason}.

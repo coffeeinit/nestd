@@ -5,7 +5,7 @@
 # CLI command + HTTP endpoint (median of BENCH_RUNS, default 3;
 # state-changing one-shot cmds run once), plus Docker/SeaweedFS when
 # available. Writes BENCHMARK-CMDS.md and prints the table.
-set -u
+set -uo pipefail
 cd "$(dirname "$0")/.."
 
 RUNS="${BENCH_RUNS:-3}"
@@ -33,6 +33,8 @@ tail -20 "$TMP/bench.log"
 export NESTD_STORE_DIR="$TMP/data"
 : > "$TMP/empty.yml"
 export NESTD_CONFIG="$TMP/empty.yml"
+export NESTD_OPERATOR_SECRET="bench-operator-secret-0123456789"
+export NESTD_DATA_TOKEN="bench-data-token-0123456789abcdef"
 
 if [ "${NESTD_SKIP_BUILD:-0}" != "1" ]; then
   make escript >"$TMP/build.log" 2>&1 || { cat "$TMP/build.log"; exit 1; }
@@ -84,10 +86,10 @@ bench_cmd "version"       "$RUNS" cli version
 bench_cmd "diagnose (daemon)" "$RUNS" cli_daemon diagnose
 bench_cmd "alarms (daemon)" "$RUNS" cli_daemon alarms
 bench_cmd "http health"   "$RUNS" curl -sf -m 5 "http://127.0.0.1:$PORT/health"
-bench_cmd "http metrics"  "$RUNS" curl -sf -m 5 -H "Authorization: Bearer $(cat "$NESTD_STORE_DIR/operator.secret")" "http://127.0.0.1:$PORT/metrics"
-bench_cmd "http cell message" "$RUNS" curl -sf -m 5 -H "Authorization: Bearer $(cat "$NESTD_STORE_DIR/operator.secret")" -X POST \
+bench_cmd "http metrics"  "$RUNS" curl -sf -m 5 -H "Authorization: Bearer $NESTD_DATA_TOKEN" "http://127.0.0.1:$PORT/metrics"
+bench_cmd "http cell message" "$RUNS" curl -sf -m 5 -H "Authorization: Bearer $NESTD_DATA_TOKEN" -X POST \
   "http://127.0.0.1:$PORT/cell/agent/bench/message" -d '{"message":"hi"}'
-bench_cmd "http cell state" "$RUNS" curl -sf -m 5 -H "Authorization: Bearer $(cat "$NESTD_STORE_DIR/operator.secret")" \
+bench_cmd "http cell state" "$RUNS" curl -sf -m 5 -H "Authorization: Bearer $NESTD_DATA_TOKEN" \
   "http://127.0.0.1:$PORT/cell/agent/bench/state"
 bench_cmd "cell send"     "$RUNS" cli_daemon cell send agent bench hello
 bench_cmd "cell list"     "$RUNS" cli_daemon cell list
@@ -103,11 +105,11 @@ bench_cmd "deploy prune"  1 cli deploy prune 1
 bench_cmd "kv put (daemon)" "$RUNS" cli_daemon kv put bench key value
 bench_cmd "kv get (daemon)" "$RUNS" cli_daemon kv get bench key
 bench_cmd "kv list (daemon)" "$RUNS" cli_daemon kv list bench
-bench_cmd "kv delete"     1 cli kv delete bench key
+bench_cmd "kv delete"     1 cli_daemon kv delete bench key
 bench_cmd "queue push (daemon)" "$RUNS" cli_daemon queue push benchq msg
 bench_cmd "queue pull (daemon)" "$RUNS" cli_daemon queue pull benchq
-bench_cmd "queue ack"     1 cli queue ack benchq 1
-bench_cmd "queue nack"    1 cli queue nack benchq 2
+bench_cmd "queue ack"     1 cli_daemon queue ack benchq 1
+bench_cmd "queue nack"    1 cli_daemon queue nack benchq 2
 bench_cmd "queue dlq (daemon)" "$RUNS" cli_daemon queue dlq benchq
 bench_cmd "sql create-table" 1 cli sql create-table benchdb t
 bench_cmd "sql insert (daemon)" "$RUNS" cli_daemon sql insert benchdb t '{"name":"x"}'

@@ -28,6 +28,8 @@
          acquire_lease/2, renew_lease/2, force_expire_lease/1,
          force_expire_cell/2, node_id/0,
          write_state_guarded/4, read_state_guarded/2,
+         write_state_guarded_app/5, read_state_guarded_app/3,
+         renew_cell/4, store_get/1, store_put_cas/3, store_delete/1,
          state_key/3,
          backend/0, configure_backend/1, apply_config/1,
          diagnose_backend/0, gate_opts/4, write_state_proven/5]).
@@ -251,6 +253,42 @@ claim_cell(App, Class, Id, Node) -> claim(own_key(App, Class, Id), Node, 10000).
 %% Short-TTL claim (fault-injection tests, fast takeover drills).
 claim_cell_ttl(Class, Id, Node, TtlMs) ->
     claim(own_key(Class, Id), Node, TtlMs).
+%% Renew only if we still own exactly this epoch; else self-fence
+%% signal for the resident cell (router/cell renew at TTL/3).
+renew_cell(App, Class, Id, Epoch) ->
+    Node = node_id(),
+    Ttl = application:get_env(nestd, lease_ttl_ms, 10000),
+    Key = case App of
+              "default" -> own_key(Class, Id);
+              _ -> own_key(App, Class, Id)
+          end,
+    case s_get(Key) of
+        {ok, Ver, #{node := Node, epoch := Epoch}} ->
+            Rec = #{node => Node, epoch => Epoch,
+                    expires_ms => now_ms() + Ttl},
+            case s_put_cas(Key, Rec, Ver) of
+                {ok, _} -> ok;
+                {error, conflict} -> {error, ownership_lost};
+                {error, _} = E -> E
+            end;
+        {ok, _, #{node := Other, epoch := Cur}} ->
+            {error, {owned_by, Other, Cur}};
+        not_found -> {error, no_owner};
+        {error, _} = E -> E
+    end.
+%% Backend store ops for fleet-wide records (waker hints/lease):
+%% bucket mode goes to the bucket, never the local dir.
+store_get(Key) -> s_get(Key).
+store_put_cas(Key, Value, Expected) -> s_put_cas(Key, Value, Expected).
+store_delete(Key) ->
+    case backend() of
+        local -> nestd_store:delete(Key);
+        {bucket, Cfg} ->
+            case validate_bucket_cfg(Cfg) of
+                {ok, Norm} -> nestd_bucket_store:delete(Norm, Key);
+                {error, _} = E -> E
+            end
+    end.
 
 %% Exactly one winner: CAS on version, epoch increments on takeover,
 %% never resets. Same-node reclaim renews, epoch unchanged.
@@ -267,18 +305,20 @@ claim(Key, Node, Ttl, Attempts) ->
                 {error, conflict} -> claim(Key, Node, Ttl, Attempts - 1);
                 {error, _} = E -> E
             end;
+        {ok, Ver, #{epoch := Epoch, expires_ms := Exp}} when Exp =< Now ->
+            %% Expired ownership (even our own) bumps epoch: the old
+            %% incarnation is fenced, never silently resumed.
+            Rec = #{node => Node, epoch => Epoch + 1, expires_ms => Now + Ttl},
+            case s_put_cas(Key, Rec, Ver) of
+                {ok, _} -> {ok, Epoch + 1};
+                {error, conflict} -> claim(Key, Node, Ttl, Attempts - 1);
+                {error, _} = E -> E
+            end;
         {ok, Ver, #{node := Node, epoch := Epoch}} ->
             Rec = #{node => Node, epoch => Epoch, expires_ms => Now + Ttl},
             case s_put_cas(Key, Rec, Ver) of
                 {ok, _} -> {ok, Epoch};
                 {error, conflict} -> claim(Key, Node, Ttl, Attempts - 1);
-                {error, _} = E -> E
-            end;
-        {ok, Ver, #{epoch := Epoch, expires_ms := Exp}} when Exp =< Now ->
-            Rec = #{node => Node, epoch => Epoch + 1, expires_ms => Now + Ttl},
-            case s_put_cas(Key, Rec, Ver) of
-                {ok, _} -> {ok, Epoch + 1};
-                {error, conflict} -> {error, conflict};
                 {error, _} = E -> E
             end;
         {ok, _Ver, #{node := Other, epoch := Epoch}} ->
@@ -327,47 +367,100 @@ force_expire_cell(Class, Id) ->
 state_key(Class, Id, Epoch) ->
     "cells/" ++ Class ++ "/" ++ Id ++ "/epoch-" ++
     integer_to_list(Epoch) ++ "/state".
+prefix("default", Class, Id) -> "cells/" ++ Class ++ "/" ++ Id;
+prefix(App, Class, Id) -> "apps/" ++ App ++ "/cells/" ++ Class ++ "/" ++ Id.
+epoch_key(App, Class, Id, Epoch) ->
+    prefix(App, Class, Id) ++ "/epoch-" ++ integer_to_list(Epoch) ++ "/state".
+watermark_key(App, Class, Id) -> prefix(App, Class, Id) ++ "/acked".
+owner_app("default", Class, Id) -> owner(Class, Id);
+owner_app(App, Class, Id) -> owner(App, Class, Id).
 
-%% write_state_guarded(Class, Id, Epoch, Data)
-%%   -> {ok, Key} | {error, no_owner}
-%%    | {error, {stale_epoch, Epoch, CurrentEpoch}}
-%%    | {error, {unknown_epoch, Epoch, CurrentEpoch}}
-%%    | {error, BackendReason}
+%% Guarded write: epoch must be current, owner node must be this
+%% node, ownership must be unexpired -- checked before AND after.
+%% State is wrapped {nestd_acked, Epoch, Data} and an acked
+%% watermark {Epoch, Sha256(Data)} is recorded; reads may only
+%% fall back to the watermark epoch (no stale resurrection).
 write_state_guarded(Class, Id, Epoch, Data) ->
-    case owner(Class, Id) of
+    write_state_guarded_app("default", Class, Id, Epoch, Data).
+write_state_guarded_app(App, Class, Id, Epoch, Data) ->
+    case check_owner(App, Class, Id, Epoch) of
+        ok ->
+            Key = epoch_key(App, Class, Id, Epoch),
+            case s_put(Key, {nestd_acked, Epoch, Data}) of
+                {ok, _Ver} ->
+                    Wm = {Epoch, crypto:hash(sha256,
+                                             term_to_binary(Data))},
+                    case s_put(watermark_key(App, Class, Id), Wm) of
+                        {ok, _} ->
+                            case check_owner(App, Class, Id, Epoch) of
+                                ok -> {ok, Key};
+                                {error, _} = E -> E
+                            end;
+                        {error, _} = E -> E
+                    end;
+                {error, _} = E -> E
+            end;
+        {error, _} = E -> E
+    end.
+
+check_owner(App, Class, Id, Epoch) ->
+    case owner_app(App, Class, Id) of
         not_found -> {error, no_owner};
         {error, _} = E -> E;
         {ok, #{epoch := Current}} when Epoch < Current ->
             {error, {stale_epoch, Epoch, Current}};
         {ok, #{epoch := Current}} when Epoch > Current ->
             {error, {unknown_epoch, Epoch, Current}};
+        {ok, Rec = #{epoch := Epoch}} ->
+            Node = node_id(),
+            Exp = maps:get(expires_ms, Rec, 0),
+            OwnerNode = maps:get(node, Rec, none),
+            Expired = Exp =< now_ms(),
+            if OwnerNode =/= Node ->
+                   {error, {owned_by, OwnerNode, Epoch}};
+               Expired ->
+                   {error, {ownership_expired, Epoch}};
+               true -> ok
+            end
+    end.
+
+read_state_guarded(Class, Id) ->
+    read_state_guarded_app("default", Class, Id).
+read_state_guarded_app(App, Class, Id) ->
+    case owner_app(App, Class, Id) of
+        not_found -> {error, no_owner};
+        {error, _} = E -> E;
         {ok, #{epoch := Epoch}} ->
-            Key = state_key(Class, Id, Epoch),
-            case s_put(Key, Data) of
-                {ok, _Ver} ->
-                    case owner(Class, Id) of
-                        {ok, #{epoch := Epoch}} -> {ok, Key};
-                        {ok, #{epoch := Current}} ->
-                            {error, {stale_epoch, Epoch, Current}};
-                        not_found -> {error, no_owner};
-                        {error, _} = E -> E
-                    end;
+            case s_get(epoch_key(App, Class, Id, Epoch)) of
+                {ok, _V, {nestd_acked, Epoch, Data}} ->
+                    {ok, Epoch, Data};
+                {ok, _V, Legacy} ->
+                    %% Pre-1.2.1 unwrapped current-epoch state.
+                    {ok, Epoch, Legacy};
+                not_found -> read_watermark(App, Class, Id, Epoch);
                 {error, _} = E -> E
             end
     end.
 
-%% read_state_guarded(Class, Id)
-%%   -> {ok, CurrentEpoch, Data} | not_found | {error, no_owner}
-%%    | {error, BackendReason}
-read_state_guarded(Class, Id) ->
-    case owner(Class, Id) of
-        not_found -> {error, no_owner};
-        {error, _} = E -> E;
-        {ok, #{epoch := Epoch}} ->
-            %% v1.2.0: acked state carries across takeover -- if the
-            %% new epoch has written nothing yet, read the latest
-            %% earlier epoch state (stale writers stay fenced).
-            read_epoch_state(Class, Id, Epoch, Epoch)
+%% Fallback ONLY to the acked watermark epoch, hash-verified.
+%% No watermark / watermark is current-but-missing / hash
+%% mismatch = not_found, never an older epoch resurrected.
+read_watermark(App, Class, Id, Current) ->
+    case s_get(watermark_key(App, Class, Id)) of
+        {ok, _V, {WmEpoch, Sha}} when WmEpoch < Current ->
+            case s_get(epoch_key(App, Class, Id, WmEpoch)) of
+                {ok, _V2, {nestd_acked, WmEpoch, Data}} ->
+                    case crypto:hash(sha256, term_to_binary(Data)) =:= Sha of
+                        true -> {ok, Current, Data};
+                        false -> {error, acked_state_corrupt}
+                    end;
+                {ok, _V2, _Legacy} -> not_found;
+                not_found -> not_found;
+                {error, _} = E -> E
+            end;
+        {ok, _V, _} -> not_found;
+        not_found -> not_found;
+        {error, _} = E -> E
     end.
 
 %% --- Output-gate proof over the installed backend -----------------
@@ -380,8 +473,12 @@ gate_opts(Class, Id, Epoch, Data) ->
     #{epoch => Epoch,
       proof => fun() ->
                    case s_get(state_key(Class, Id, Epoch)) of
+                       {ok, _Ver, {nestd_acked, Epoch, Data}} ->
+                           {ok, {state_durable, backend_kind()}};
                        {ok, _Ver, Data} ->
                            {ok, {state_durable, backend_kind()}};
+                       {ok, _Ver, {nestd_acked, _E, Other}} ->
+                           {error, {state_mismatch, Other}};
                        {ok, _Ver, Other} ->
                            {error, {state_mismatch, Other}};
                        not_found -> {error, state_not_durable};
@@ -389,9 +486,10 @@ gate_opts(Class, Id, Epoch, Data) ->
                    end
                end,
       ownership => fun() ->
-                       case owner(Class, Id) of
-                           {ok, #{epoch := Current}} -> {ok, Current};
-                           not_found -> {error, no_owner};
+                       case check_owner("default", Class, Id, Epoch) of
+                           ok -> {ok, Epoch};
+                           {error, {stale_epoch, _, Current}} ->
+                               {ok, Current};
                            {error, _} = E -> E
                        end
                    end}.
@@ -408,13 +506,5 @@ write_state_proven(Class, Id, Epoch, Data, Reply) ->
         {ok, _Key} ->
             nestd_gate:release_after_proven(
               Reply, gate_opts(Class, Id, Epoch, Data));
-        {error, _} = E -> E
-    end.
-
-read_epoch_state(_Class, _Id, _Current, 0) -> not_found;
-read_epoch_state(Class, Id, Current, Epoch) ->
-    case s_get(state_key(Class, Id, Epoch)) of
-        {ok, _Ver, Data} -> {ok, Current, Data};
-        not_found -> read_epoch_state(Class, Id, Current, Epoch - 1);
         {error, _} = E -> E
     end.

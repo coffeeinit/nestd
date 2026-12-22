@@ -469,7 +469,7 @@ container_config_gen() ->
                  nestd_container:validate_config(#{backend => bogus})),
     ?assertMatch({error, {invalid_config, _}},
                  nestd_container:validate_config(#{vcpu => 0})),
-    Rules = nestd_container:firewall_rules(#{allow => [<<"pypi.org:443">>]}),
+    Rules = nestd_container:firewall_rules(#{allow => [<<"151.101.0.223:443">>]}),
     Text = iolist_to_binary(lists:join(<<"
 ">>, Rules)),
     ?assert(binary:match(Text, <<"policy drop">>) =/= nomatch).

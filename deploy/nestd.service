@@ -1,0 +1,28 @@
+[Unit]
+Description=nestd cell daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nestd
+Group=nestd
+WorkingDirectory=/opt/nestd
+EnvironmentFile=-/etc/nestd/nestd.env
+# Secrets (distinct, >=16 chars) in /etc/nestd/nestd.env (0600):
+#   NESTD_OPERATOR_SECRET=...
+#   NESTD_DATA_TOKEN=...
+#   NESTD_STORE_DIR=/var/lib/nestd
+ExecStart=/usr/bin/erl -noshell -pa /opt/nestd/ebin -eval "application:ensure_all_started(nestd), receive after infinity -> ok end."
+Restart=unless-stopped
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/nestd
+StateDirectory=nestd
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

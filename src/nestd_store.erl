@@ -11,6 +11,10 @@
 %%    so unrelated keys never block each other.
 %% Multi-host authority is the bucket (nestd_s3 conditional PUT); this
 %% store is dev / single-node mode.
+%% v1.2.1: every put fsyncs tmp file + parent dir (0700 store,
+%% 0600 files); put_cas(none) writes tmp then hard-links into
+%% place (atomic exclusive, never a torn visible file); corrupt
+%% files are {error,{corrupt,Key}}, never not_found.
 -module(nestd_store).
 -export([dir/0, put/2, put_cas/3, get/1, delete/1, list/1,
          put_binary/2, get_binary/1]).
@@ -30,15 +34,16 @@ put(Key, Value) ->
 
 %% Expected = none (must not exist) | integer version.
 put_cas(Key, Value, none) ->
-    P = path(Key), ok = filelib:ensure_dir(P),
-    case file:open(P, [write, exclusive, raw, binary]) of
-        {ok, Fd} ->
-            ok = file:write(Fd, term_to_binary({1, Value})),
-            ok = file:close(Fd),
-            {ok, 1};
-        {error, eexist} -> {error, conflict};
-        {error, Reason} -> {error, Reason}
-    end;
+    P = path(Key), ok = ensure_parent(P),
+    Tmp = tmp_name(P),
+    ok = write_sync(Tmp, term_to_binary({1, Value})),
+    Result = case file:make_link(Tmp, P) of
+                 ok -> sync_dir(filename:dirname(P)), {ok, 1};
+                 {error, eexist} -> {error, conflict};
+                 {error, Reason} -> {error, Reason}
+             end,
+    file:delete(Tmp),
+    Result;
 put_cas(Key, Value, Expected) when is_integer(Expected) ->
     with_key_lock(Key, fun() ->
         case read(Key) of
@@ -51,9 +56,12 @@ get(Key) -> read(Key).
 
 %% Raw binary objects (deploy bundles, assets snapshots).
 put_binary(Key, Bin) ->
-    P = path(Key), ok = filelib:ensure_dir(P),
+    P = path(Key), ok = ensure_parent(P),
     Tmp = tmp_name(P),
-    ok = file:write_file(Tmp, Bin), ok = file:rename(Tmp, P), ok.
+    ok = write_sync(Tmp, Bin),
+    ok = file:rename(Tmp, P),
+    sync_dir(filename:dirname(P)),
+    ok.
 
 get_binary(Key) ->
     case file:read_file(path(Key)) of
@@ -61,7 +69,10 @@ get_binary(Key) ->
         {error, enoent} -> not_found;
         {error, Reason} -> {error, Reason}
     end.
-delete(Key) -> file:delete(path(Key)), ok.
+delete(Key) ->
+    P = path(Key), R = file:delete(P),
+    sync_dir(filename:dirname(P)),
+    case R of ok -> ok; {error, enoent} -> ok; E -> E end.
 
 %% Recursive walk, no wildcard interpretation: keys containing
 %% *, ?, [ ] list/delete correctly (bug 4).
@@ -83,16 +94,40 @@ walk(Base) ->
 read(Key) ->
     case file:read_file(path(Key)) of
         {ok, Bin} ->
-            try {Ver, Val} = binary_to_term(Bin), {ok, Ver, Val}
-            catch _:_ -> not_found end;
-        {error, _} -> not_found
+            try {Ver, Val} = binary_to_term(Bin, [safe]),
+                 {ok, Ver, Val}
+            catch _:_ -> {error, {corrupt, Key}} end;
+        {error, enoent} -> not_found;
+        {error, Reason} -> {error, {store_read, Key, Reason}}
     end.
 
 write(Key, Ver, Value) ->
-    P = path(Key), ok = filelib:ensure_dir(P),
+    P = path(Key), ok = ensure_parent(P),
     Tmp = tmp_name(P),
-    ok = file:write_file(Tmp, term_to_binary({Ver, Value})),
-    ok = file:rename(Tmp, P).
+    ok = write_sync(Tmp, term_to_binary({Ver, Value})),
+    ok = file:rename(Tmp, P),
+    sync_dir(filename:dirname(P)),
+    ok.
+
+%% fsync tmp before rename/link; 0600 file, 0700 store root.
+write_sync(Path, Bin) ->
+    {ok, Fd} = file:open(Path, [write, raw, binary]),
+    ok = file:write(Fd, Bin),
+    ok = file:sync(Fd),
+    ok = file:close(Fd),
+    _ = file:change_mode(Path, 8#600),
+    ok.
+
+ensure_parent(P) ->
+    ok = filelib:ensure_dir(P),
+    _ = file:change_mode(dir(), 8#700),
+    ok.
+
+sync_dir(Dir) ->
+    case file:open(Dir, [read, raw]) of
+        {ok, Fd} -> _ = file:sync(Fd), file:close(Fd), ok;
+        _ -> ok
+    end.
 
 tmp_name(P) ->
     P ++ ".tmp." ++ integer_to_list(erlang:unique_integer([positive])) ++

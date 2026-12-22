@@ -1,4 +1,9 @@
 # Nestd config (Ubuntu + Docker only)
+# Secrets via env, distinct, >=16 chars (boot fails closed):
+#   NESTD_OPERATOR_SECRET  operator CLI signing only
+#   NESTD_DATA_TOKEN       Bearer/WS data routes
+#   NESTD_SECRET_KEY       encrypts stored secrets at rest
+# data_token: (prefer env; config value also accepted)
 http_port: 8787
 ws_port: 8788
 store_dir: data

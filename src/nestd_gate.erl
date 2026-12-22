@@ -81,13 +81,19 @@ release_after_proven(Reply, Opts) ->
 validate_proven(Opts) when is_map(Opts) ->
     Proof = maps:get(proof, Opts, none),
     Ownership = maps:get(ownership, Opts, none),
-    HasEpoch = maps:is_key(epoch, Opts),
+    Epoch = maps:get(epoch, Opts, none),
+    Timeout = maps:get(timeout_ms, Opts, 10000),
     if not is_function(Proof, 0) ->
            {error, {invalid_gate_options, proof}};
        not is_function(Ownership, 0) ->
            {error, {invalid_gate_options, ownership}};
-       not HasEpoch ->
+       Epoch =:= none orelse Epoch =:= undefined ->
+           %% Epoch must be present and is compared exactly on
+           %% group join / ownership re-read (any term: fleet
+           %% epochs are integers, legacy callers use atoms).
            {error, {invalid_gate_options, epoch}};
+       not (is_integer(Timeout) andalso Timeout > 0) ->
+           {error, {invalid_gate_options, timeout_ms}};
        true -> ok
     end;
 validate_proven(_) -> {error, {invalid_gate_options, not_a_map}}.
@@ -102,8 +108,19 @@ legacy_result(Fun) ->
         Other -> {error, {bad_durability_result, Other}}
     end.
 
-%% Proof first, ownership re-read second; both must pass.
+%% Proof first, ownership re-read second; both must pass, within
+%% timeout_ms (default 10s): a hung proof fails, never releases.
 proven_result(Opts) ->
+    Timeout = maps:get(timeout_ms, Opts, 10000),
+    Parent = self(),
+    Pid = spawn(fun() -> Parent ! {self(), proven_result_inner(Opts)} end),
+    receive
+        {Pid, Result} -> Result
+    after Timeout ->
+        exit(Pid, kill),
+        {error, {proof_timeout, Timeout}}
+    end.
+proven_result_inner(Opts) ->
     Proof = maps:get(proof, Opts),
     case (catch Proof()) of
         ok -> check_ownership(Opts);
@@ -125,7 +142,7 @@ check_ownership(Opts) ->
         Actual -> {error, {stale_epoch, Expected, Actual}}
     end.
 
-init([]) -> {ok, #{pending => #{}, groups => #{},
+init([]) -> {ok, #{pending => #{}, groups => #{}, group_workers => #{},
                    stats => #{batches => 0, replies => 0, proofs => 0}}}.
 
 handle_call({submit, Waiter, Reply, CheckFun}, _From, S) ->
@@ -142,38 +159,50 @@ handle_call({submit_group, Waiter, Key, Reply, Opts, WindowMs}, _From, S) ->
             G = #{opts => Opts, waiters => [{Ref, Waiter, Reply}]},
             {reply, {ok, Ref}, S#{groups := Groups#{Key => G}}};
         G ->
-            Waiters = [{Ref, Waiter, Reply} | maps:get(waiters, G)],
-            S2 = S#{groups := Groups#{Key := G#{waiters := Waiters}}},
-            case length(Waiters) >= 64 of
-                true -> self() ! {flush_group, Key}; false -> ok end,
-            {reply, {ok, Ref}, S2}
+            case maps:get(epoch, maps:get(opts, G)) =:=
+                 maps:get(epoch, Opts) of
+                false ->
+                    {reply, {error, {epoch_mismatch,
+                                     maps:get(epoch, maps:get(opts, G)),
+                                     maps:get(epoch, Opts)}}, S};
+                true -> join_group(Key, Ref, Waiter, Reply, G, Groups, S)
+            end
     end;
 handle_call(pending, _From, S) ->
     {reply, maps:size(maps:get(pending, S)) +
             lists:sum([length(maps:get(waiters, G)) || G <- maps:values(maps:get(groups, S))]), S};
 handle_call(group_stats, _From, S) -> {reply, maps:get(stats, S), S}.
+join_group(Key, Ref, Waiter, Reply, G, Groups, S) ->
+    Waiters = [{Ref, Waiter, Reply} | maps:get(waiters, G)],
+    S2 = S#{groups := Groups#{Key := G#{waiters := Waiters}}},
+    case length(Waiters) >= 64 of
+        true -> self() ! {flush_group, Key}; false -> ok end,
+    {reply, {ok, Ref}, S2}.
 handle_cast(_, S) -> {noreply, S}.
 handle_info({flush_group, Key}, S) ->
     case maps:take(Key, maps:get(groups, S)) of
         error -> {noreply, S};
         {G, Groups2} ->
             Gate = self(), Opts = maps:get(opts, G), Waiters = maps:get(waiters, G),
-            Worker = spawn(fun() -> Gate ! {group_done, Waiters, (catch proven_result(Opts))} end),
+            Worker = spawn(fun() -> Gate ! {group_done, self(), Waiters, (catch proven_result(Opts))} end),
             erlang:monitor(process, Worker),
             St = maps:get(stats, S),
             St2 = St#{batches := maps:get(batches, St) + 1,
                       proofs := maps:get(proofs, St) + 1,
                       replies := maps:get(replies, St) + length(Waiters)},
-            {noreply, S#{groups := Groups2, stats := St2}}
+            GW = maps:get(group_workers, S, #{}),
+            {noreply, S#{groups := Groups2, stats := St2,
+                         group_workers := GW#{Worker => Waiters}}}
     end;
-handle_info({group_done, Waiters, Result}, S) ->
+handle_info({group_done, Worker, Waiters, Result}, S) ->
     [case Result of
          ok -> W ! {gate_released, Ref, Reply};
          {error, R} -> W ! {gate_failed, Ref, R};
          {'EXIT', R} -> W ! {gate_failed, Ref, {durability_crashed, R}};
          Other -> W ! {gate_failed, Ref, {bad_durability_result, Other}}
      end || {Ref, W, Reply} <- Waiters],
-    {noreply, S};
+    GW = maps:get(group_workers, S, #{}),
+    {noreply, S#{group_workers := maps:remove(Worker, GW)}};
 handle_info({durability_done, Ref, Result}, S) ->
     case maps:take(Ref, maps:get(pending, S)) of
         error -> {noreply, S};
@@ -190,5 +219,10 @@ handle_info({'DOWN', _M, process, Worker, Reason}, S) ->
     Pending = maps:get(pending, S),
     Failed = [{Ref, W} || {Ref, {W, _R, Wk}} <- maps:to_list(Pending), Wk =:= Worker],
     [W ! {gate_failed, Ref, {durability_crashed, Reason}} || {Ref, W} <- Failed],
-    {noreply, S#{pending := maps:without([R || {R, _} <- Failed], Pending)}};
+    GW = maps:get(group_workers, S, #{}),
+    GroupWaiters = maps:get(Worker, GW, []),
+    [W ! {gate_failed, Ref, {durability_crashed, Reason}}
+     || {Ref, W, _Reply} <- GroupWaiters],
+    {noreply, S#{pending := maps:without([R || {R, _} <- Failed], Pending),
+                 group_workers := maps:remove(Worker, GW)}};
 handle_info(_, S) -> {noreply, S}.

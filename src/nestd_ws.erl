@@ -28,13 +28,36 @@ handle_info(_, S) -> {noreply, S}.
 accept(Listen) ->
     case gen_tcp:accept(Listen) of
         {ok, Sock} ->
-            case (catch nestd_ratelimit:allow(ws_conn, 2000, 1000)) of
-                {error, {rate_limited, _}} -> gen_tcp:close(Sock);
-                _ -> spawn(fun() -> conn(Sock) end)
+            Max = application:get_env(nestd, ws_max_connections,
+                                      application:get_env(
+                                        nestd, max_connections, 10000)),
+            Over = conn_count(1) > Max,
+            Limited = case Over of
+                          true -> true;
+                          false ->
+                              case (catch nestd_ratelimit:allow(
+                                            ws_conn, 2000, 1000)) of
+                                  {error, {rate_limited, _}} -> true;
+                                  _ -> false
+                              end
+                      end,
+            case Limited of
+                true -> conn_count(-1), gen_tcp:close(Sock);
+                false -> spawn(fun() ->
+                                   try conn(Sock)
+                                   after conn_count(-1) end
+                               end)
             end,
             accept(Listen);
         {error, _} -> ok
     end.
+conn_count(Delta) ->
+    case ets:info(nestd_ws_conns) of
+        undefined -> try ets:new(nestd_ws_conns, [named_table, public])
+                     catch _:_ -> ok end;
+        _ -> ok
+    end,
+    ets:update_counter(nestd_ws_conns, count, Delta, {count, 0}).
 
 accept_key(Key) ->
     base64:encode(crypto:hash(sha, <<Key/binary,
@@ -48,11 +71,14 @@ conn(Sock) ->
                     Resp = ["HTTP/1.1 101 Switching Protocols\r\n",
                             "Upgrade: websocket\r\nConnection: Upgrade\r\n",
                             "Sec-WebSocket-Accept: ", accept_key(Key), "\r\n\r\n"],
-                    gen_tcp:send(Sock, Resp),
                     %% Park: activate then shed cell; socket stays held.
-                    {ok, _} = nestd_router:get_state(Class, Id),
-                    nestd_router:shed(Class, Id),
-                    loop(Sock, Class, Id, Rest, none);
+                    case nestd_router:get_state(Class, Id) of
+                        {ok, _} ->
+                            gen_tcp:send(Sock, Resp),
+                            nestd_router:shed(Class, Id),
+                            loop(Sock, Class, Id, Rest, none);
+                        {error, _} -> gen_tcp:close(Sock)
+                    end;
                 error -> gen_tcp:close(Sock)
             end;
         _ -> gen_tcp:close(Sock)
@@ -76,12 +102,20 @@ handshake(Head) ->
     Key = header(<<"sec-websocket-key">>, Headers),
     [PathOnly | _] = binary:split(Path, <<"?">>),
     Segs = [S || S <- binary:split(PathOnly, <<"/">>, [global]), S =/= <<>>],
-    case {Segs, Key, ws_authorized(Path, Headers) andalso
+    SegsOk = case Segs of
+                 [<<"ws">>, C, I] -> valid_segment(C) andalso valid_segment(I);
+                 _ -> false
+             end,
+    case {Segs, Key, SegsOk andalso ws_authorized(Path, Headers) andalso
                       origin_ok(Headers)} of
         {[<<"ws">>, Class, Id], K, true} when K =/= none ->
             {ok, binary_to_list(Class), binary_to_list(Id), K};
         _ -> error
     end.
+valid_segment(S) ->
+    S =/= <<>> andalso S =/= <<".">> andalso S =/= <<"..">> andalso
+    binary:match(S, [<<"%">>, <<"\\">>, <<"/">>]) =:= nomatch andalso
+    lists:all(fun(C) -> C > 32 andalso C < 127 end, binary_to_list(S)).
 %% Origin check (bug 5): browser Origin must match Host or
 %% NESTD_WS_ORIGINS allowlist (comma list). No Origin = non-browser.
 origin_ok(Headers) ->
@@ -98,18 +132,27 @@ origin_ok(Headers) ->
              (Origin =:= <<"http://", Host/binary>> orelse
               Origin =:= <<"https://", Host/binary>>))
     end.
+%% Header Bearer preferred; ?token= kept for browser compat
+%% (constant-time compare either way). Credential is the data
+%% token when configured, else operator secret fallback.
 ws_authorized(Path, Headers) ->
     case nestd_auth:data_auth_required() of
         false -> true;
         true ->
-            Secret = nestd_auth:secret(),
-            Token = case binary:split(Path, <<"token=">>) of
+            Cred = nestd_auth:data_credential(),
+            Token = case binary:split(Path, <<"?token=">>) of
                         [_, T] -> hd(binary:split(T, <<"&">>));
-                        _ -> none end,
-            Bearer = header(<<"authorization">>, Headers),
-            (Token =/= none andalso byte_size(Token) =:= byte_size(Secret)
-             andalso crypto:hash_equals(Token, Secret))
-            orelse Bearer =:= <<"Bearer ", Secret/binary>>
+                        _ -> none
+                    end,
+            BearerOk = case header(<<"authorization">>, Headers) of
+                           <<"Bearer ", BT/binary>> ->
+                               nestd_auth:token_equals(
+                                 string:trim(BT), Cred);
+                           _ -> false
+                       end,
+            BearerOk orelse
+                (Token =/= none andalso
+                 nestd_auth:token_equals(Token, Cred))
     end.
 
 header(Name, Headers) ->
@@ -121,6 +164,10 @@ header(Name, Headers) ->
 %% Frag = none | {Op, AccBin} for fragmented text/binary.
 loop(Sock, Class, Id, Buf, Frag) ->
     case decode_frame2(Buf) of
+        {ok, #{masked := false}, _Rest} ->
+            %% RFC6455: client frames MUST be masked.
+            gen_tcp:send(Sock, close_frame(<<1002:16>>)),
+            gen_tcp:close(Sock);
         {ok, #{fin := Fin, op := Op, payload := Payload}, Rest} ->
             case Op of
                 1 -> handle_data(Sock, Class, Id, Rest, 1, Payload, Fin, Frag);
@@ -147,10 +194,21 @@ loop(Sock, Class, Id, Buf, Frag) ->
         {error, _} -> gen_tcp:close(Sock)
     end.
 
+handle_data(Sock, _Class, _Id, _Rest, _Op, Payload, _Fin, _Frag)
+  when byte_size(Payload) > 1048576 ->
+    %% Fragmented message total cap 1 MiB.
+    gen_tcp:send(Sock, close_frame(<<1009:16>>)),
+    gen_tcp:close(Sock);
 handle_data(Sock, Class, Id, Rest, Op, Payload, false, _Frag) ->
     loop(Sock, Class, Id, Rest, {Op, Payload});
 handle_data(Sock, Class, Id, Rest, Op, Payload, true, _Frag) ->
-    {ok, State} = nestd_router:send(Class, Id, Payload),
+    case nestd_router:send(Class, Id, Payload) of
+        {ok, State} -> handle_data_reply(Sock, Class, Id, Rest, Op, State);
+        {error, _} ->
+            gen_tcp:send(Sock, close_frame(<<1011:16>>)),
+            gen_tcp:close(Sock)
+    end.
+handle_data_reply(Sock, Class, Id, Rest, Op, State) ->
     %% v1.1.0 fast path: reply carries count + last 50 messages
     %% only (full history via HTTP /cell/:c/:i/state). Encoding the
     %% whole growing history per frame was O(n^2) on echo.
@@ -201,17 +259,18 @@ decode_frame(_) -> incomplete.
 
 %% decode_frame2: like decode_frame/1 plus fin bit, for
 %% fragmented messages. {ok, #{fin,op,payload}, Rest} | incomplete
-decode_frame2(<<FinOp, _MaskLen, _/binary>> = Bin) ->
+decode_frame2(<<FinOp, MaskLen, _/binary>> = Bin) ->
     case decode_frame(Bin) of
         {ok, Op, Payload, Rest} ->
             {ok, #{fin => (FinOp band 16#80) =/= 0, op => Op,
+                   masked => (MaskLen band 16#80) =/= 0,
                    payload => Payload}, Rest};
         Other -> Other
     end;
 decode_frame2(_) -> incomplete.
 
 frame_len(Len, Rest) when Len < 126 -> {Len, Rest};
-frame_len(127, <<Len:64, _/binary>>) when Len > 16777216 -> {error, frame_too_large};
+frame_len(127, <<Len:64, _/binary>>) when Len > 1048576 -> {error, frame_too_large};
 frame_len(126, <<Len:16, Rest/binary>>) -> {Len, Rest};
 frame_len(127, <<Len:64, Rest/binary>>) -> {Len, Rest};
 frame_len(_, _) -> incomplete.

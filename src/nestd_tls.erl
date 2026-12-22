@@ -60,7 +60,7 @@ handle_conn(Sock) ->
 
 route(<<"GET">>, <<"/health">>) ->
     {200, nestd_json:encode(#{status => <<"ok">>, service => <<"nestd">>,
-                                 version => <<"1.2.0">>, tls => true})};
+                                 version => list_to_binary(version()), tls => true})};
 route(<<"GET">>, <<"/metrics">>) ->
     Snap = case catch nestd_telemetry:snapshot() of
                M when is_map(M) -> M;
@@ -115,4 +115,11 @@ collect(Port, Acc, Timeout) ->
     after Timeout ->
         catch port_close(Port),
         {error, {openssl_timeout, Timeout}}
+    end.
+
+version() ->
+    _ = application:load(nestd),
+    case application:get_key(nestd, vsn) of
+        {ok, Vsn} -> Vsn;
+        undefined -> "unknown"
     end.

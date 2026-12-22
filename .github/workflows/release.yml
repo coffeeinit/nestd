@@ -1,6 +1,6 @@
 name: release
 
-# Tag push (v1.2.0) -> test -> escript -> zip + sha256 -> GitHub Release.
+# Tag push (v1.2.1) -> test -> escript -> zip + sha256 -> GitHub Release.
 # Ubuntu only, OTP 25 (locked scope, parity p86).
 
 on:
@@ -65,7 +65,10 @@ jobs:
           # reliably resolve ../ paths outside GITHUB_WORKSPACE.
           cd ..
           zip -r "nestd-${GITHUB_REF_NAME}.zip" nestd \
-            -x "nestd/.git/*" "nestd/ebin/*" "nestd/data/*"
+            -x "nestd/.git/*" "nestd/ebin/*" "nestd/data/*" \
+               "nestd/.env" "nestd/nestd.yml" "nestd/operator.secret" \
+               "nestd/release/*" "*.zip" "*.snap" "*.bundle" \
+               "*/__pycache__/*" "nestd/erl_crash.dump"
           sha256sum "nestd-${GITHUB_REF_NAME}.zip" \
             > "nestd-${GITHUB_REF_NAME}.zip.sha256"
           mv "nestd-${GITHUB_REF_NAME}.zip" \

@@ -23,7 +23,7 @@
 %% the cell never comes up half-initialised.
 -module(nestd_cell).
 -behaviour(gen_statem).
--export([start_link/2, start_link/3, message/2, get_state/1, set_alarm/2,
+-export([start_link/2, start_link/3, start/3, message/2, get_state/1, set_alarm/2,
          shed/1, register_constructor/2, register_constructor/3,
          unregister_constructor/1, unregister_constructor/2,
          constructor/1, constructor/2,
@@ -32,12 +32,30 @@
          code_change/4]).
 
 start_link(Class, Id) -> start_link("default", Class, Id).
+%% Unlinked start for router: activation refusal must not kill
+%% the router via link exit signal.
+start(App, Class, Id) ->
+    case gen_statem:start(?MODULE,
+                          {norm(App), norm(Class), norm(Id)}, []) of
+        {error, {shutdown, Reason}} -> {error, Reason};
+        Other -> Other
+    end.
 start_link(App, Class, Id) ->
-    gen_statem:start_link(?MODULE, {norm(App), norm(Class), norm(Id)}, []).
+    case gen_statem:start_link(?MODULE,
+                               {norm(App), norm(Class), norm(Id)}, []) of
+        {error, {shutdown, Reason}} -> {error, Reason};
+        Other -> Other
+    end.
 message(Pid, Msg) -> gen_statem:call(Pid, {message, Msg}).
 get_state(Pid) -> gen_statem:call(Pid, get_state).
 set_alarm(Pid, Ms) -> gen_statem:cast(Pid, {set_alarm, Ms}).
-shed(Pid) -> gen_statem:cast(Pid, shed).
+%% Synchronous shed: caller (delete/GC) must know terminate-time
+%% persist finished before it deletes keys.
+shed(Pid) ->
+    case catch gen_statem:call(Pid, shed, 5000) of
+        ok -> ok;
+        _ -> gen_statem:cast(Pid, shed)
+    end.
 
 %% ---- constructor registry (persistent_term: survives shed, no
 %% extra supervised process needed) ------------------------------------
@@ -135,6 +153,19 @@ key("default", C, I) -> "cells/" ++ C ++ "/" ++ I ++ "/state";
 key(App, C, I) -> "apps/" ++ App ++ "/cells/" ++ C ++ "/" ++ I ++ "/state".
 
 init({App, Class, Id}) ->
+    %% Ownership wired into activation: claim (epoch) before the
+    %% cell exists; owned elsewhere = activation refused typed.
+    Claim = case App of
+                "default" -> nestd_fleet:claim_cell(
+                               Class, Id, nestd_fleet:node_id());
+                _ -> nestd_fleet:claim_cell(
+                       App, Class, Id, nestd_fleet:node_id())
+            end,
+    case Claim of
+        {ok, Epoch} -> init_claimed(App, Class, Id, Epoch);
+        {error, Reason} -> {stop, {shutdown, {ownership_refused, Reason}}}
+    end.
+init_claimed(App, Class, Id, Epoch) ->
     Loaded = normalize(load_state(App, Class, Id)),
     Activation = maps:get(activations, Loaded, 0) + 1,
     State0 = Loaded#{activations := Activation},
@@ -145,14 +176,17 @@ init({App, Class, Id}) ->
         {ok, State} ->
             Idle = application:get_env(nestd, idle_ms, 60000),
             D = #{app => App, class => Class, id => Id,
-                  state => State, idle => Idle},
+                  state => State, idle => Idle, epoch => Epoch},
+            schedule_renew(),
             %% Persist immediately so the activation (and any
             %% constructor state change) is durable even if the
             %% cell is shed before its first message.
-            persist(D),
-            {ok, resident, D, [{state_timeout, Idle, idle}]};
+            case persist(D) of
+                ok -> {ok, resident, D, [{state_timeout, Idle, idle}]};
+                {error, Reason} -> {stop, {shutdown, {persist_refused, Reason}}}
+            end;
         {error, Reason} ->
-            {stop, {constructor_failed, Class, Id, Reason}}
+            {stop, {shutdown, {constructor_failed, Class, Id, Reason}}}
     end.
 
 normalize(S) when is_map(S) ->
@@ -163,15 +197,37 @@ normalize(S) when is_map(S) ->
 normalize(_) -> #{count => 0, messages => [], inbox => [],
                   activations => 0}.
 
+handle_event({call, From}, {message, {nestd_alarm, DeliveryId, Msg}},
+             resident, D = #{state := S}) ->
+    %% Idempotent alarm delivery (waker fire-then-delete may
+    %% redeliver after a crash): same delivery id counts once.
+    Seen = maps:get(seen_alarms, S, []),
+    case lists:member(DeliveryId, Seen) of
+        true ->
+            {keep_state, D, [{reply, From, {ok, S}},
+                             {state_timeout, maps:get(idle, D), idle}]};
+        false ->
+            S1 = S#{seen_alarms => cap_list(Seen ++ [DeliveryId], 100)},
+            handle_event({call, From}, {message, Msg}, resident,
+                         D#{state := S1})
+    end;
 handle_event({call, From}, {message, Msg}, resident, D = #{state := S}) ->
     Cap = application:get_env(nestd, cell_history_cap, 1000),
     S2 = S#{count := maps:get(count, S) + 1,
             messages := cap_list(maps:get(messages, S) ++ [Msg], Cap),
             inbox := cap_list(maps:get(inbox, S) ++ [Msg], Cap)},
-    D2 = D#{state := S2}, persist(D2),
-    catch nestd_telemetry:inc(cell_messages),
-    {keep_state, D2, [{reply, From, {ok, S2}},
-                      {state_timeout, maps:get(idle, D), idle}]};
+    D2 = D#{state := S2},
+    case persist(D2) of
+        ok ->
+            catch nestd_telemetry:inc(cell_messages),
+            {keep_state, D2, [{reply, From, {ok, S2}},
+                              {state_timeout, maps:get(idle, D), idle}]};
+        {error, Reason} ->
+            %% Fenced mid-message: reply is an error, never a
+            %% success for an unpersisted write; cell stops.
+            {stop_and_reply, {shutdown, {persist_refused, Reason}},
+             [{reply, From, {error, {persist_refused, Reason}}}], D2}
+    end;
 handle_event({call, From}, get_state, resident, D) ->
     {keep_state, D, [{reply, From, {ok, maps:get(state, D)}},
                      {state_timeout, maps:get(idle, D), idle}]};
@@ -179,12 +235,40 @@ handle_event({call, From}, activation_count, resident, D) ->
     {keep_state, D,
      [{reply, From, {ok, maps:get(activations, maps:get(state, D), 0)}},
       {state_timeout, maps:get(idle, D), idle}]};
-handle_event(cast, {set_alarm, Ms}, resident, D) ->
+handle_event(cast, {set_alarm, Ms}, resident, D)
+  when is_integer(Ms), Ms >= 0 ->
+    %% Persist a fleet waker hint too: if this cell sheds/dies,
+    %% the waker still fires it (exactly the alarm contract).
+    case maps:get(app, D) of
+        "default" ->
+            _ = (catch nestd_waker:set_hint(
+                         maps:get(class, D), maps:get(id, D),
+                         erlang:system_time(millisecond) + Ms,
+                         <<"alarm">>));
+        _ -> ok
+    end,
     erlang:send_after(Ms, self(), alarm_fire),
     {keep_state, D, [{state_timeout, maps:get(idle, D) + Ms, idle}]};
+handle_event(cast, {set_alarm, _BadMs}, resident, D) ->
+    {keep_state, D};
+handle_event({call, From}, shed, resident, D) ->
+    persist(D), {stop_and_reply, normal, [{reply, From, ok}], D};
 handle_event(cast, shed, resident, D) ->
     persist(D), {stop, normal};
+handle_event(info, renew_ownership, resident, D) ->
+    case nestd_fleet:renew_cell(maps:get(app, D), maps:get(class, D),
+                                maps:get(id, D), maps:get(epoch, D, 0)) of
+        ok -> schedule_renew(),
+              %% Do not reset idle state_timeout: renew is not
+              %% activity, else short TTL keeps cells resident.
+              {keep_state, D};
+        {error, Reason} ->
+            %% Self-fence: ownership lost, stop without persisting.
+            {stop, {shutdown, {self_fenced, Reason}}, D#{fenced => true}}
+    end;
 handle_event(info, alarm_fire, resident, D = #{state := S}) ->
+    _ = (catch nestd_waker:delete_hint(maps:get(class, D),
+                                       maps:get(id, D))),
     Cap = application:get_env(nestd, cell_history_cap, 1000),
     S2 = S#{messages := cap_list(maps:get(messages, S) ++ [<<"alarm">>], Cap)},
     D2 = D#{state := S2}, persist(D2),
@@ -206,23 +290,54 @@ load_state(App, Class, Id) ->
                 _ -> Default
             end;
         _ ->
-            case nestd_store:get(key(App, Class, Id)) of
-                {ok, _V, S} -> S;
-                not_found -> Default
+            case nestd_fleet:read_state_guarded_app(App, Class, Id) of
+                {ok, _Epoch, S} when is_map(S),
+                                     is_map_key(count, S),
+                                     is_map_key(messages, S) -> S;
+                %% Guarded payload may be gate-proof ack data,
+                %% not cell state: fall back to plain mirror.
+                _ ->
+                    case nestd_store:get(key(App, Class, Id)) of
+                        {ok, _V, S} -> S;
+                        not_found -> Default;
+                        {error, _} = E -> error(E)
+                    end
             end
     end.
 
 sqlite_path() -> filename:join(nestd_store:dir(), "cell-state.db").
 
-persist(#{app := A, class := C, id := I, state := S}) ->
-    case application:get_env(nestd, cell_state_backend, term) of
-        sqlite ->
-            {ok, _Backend} = nestd_cell_state:save(sqlite_path(),
-                                                     key(A, C, I), S),
-            ok;
-        _ ->
-            nestd_store:put(key(A, C, I), S), ok
+persist(D = #{app := A, class := C, id := I, state := S}) ->
+    case maps:get(fenced, D, false) of
+        true -> {error, self_fenced};
+        false ->
+            case application:get_env(nestd, cell_state_backend, term) of
+                sqlite ->
+                    case nestd_fleet:write_state_guarded_app(
+                           A, C, I, maps:get(epoch, D, 0), S) of
+                        {ok, _} ->
+                            {ok, _} = nestd_cell_state:save(
+                                        sqlite_path(), key(A, C, I), S),
+                            ok;
+                        {error, _} = E -> E
+                    end;
+                _ ->
+                    case nestd_fleet:write_state_guarded_app(
+                           A, C, I, maps:get(epoch, D, 0), S) of
+                        {ok, _} ->
+                            %% Plain mirror for peek/legacy readers,
+                            %% only after the guarded write landed.
+                            {ok, _} = nestd_store:put(key(A, C, I), S),
+                            ok;
+                        {error, _} = E -> E
+                    end
+            end
     end.
+
+schedule_renew() ->
+    Ttl = application:get_env(nestd, lease_ttl_ms, 10000),
+    erlang:send_after(max(10, Ttl div 3), self(), renew_ownership),
+    ok.
 
 cap_list(L, Cap) when length(L) =< Cap -> L;
 cap_list(L, Cap) -> lists:nthtail(length(L) - Cap, L).

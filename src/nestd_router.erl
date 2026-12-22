@@ -55,12 +55,20 @@ peek_state(Class, Id) ->
     case lookup({"default", Class, Id}) of
         {ok, Pid} -> nestd_cell:get_state(Pid);
         none ->
-            Key = "cells/" ++ Class ++ "/" ++ Id ++ "/state",
-            case nestd_store:get(Key) of
-                {ok, _V, S} -> {ok, S};
-                not_found -> not_found
+            case nestd_fleet:read_state_guarded(Class, Id) of
+                {ok, _Epoch, S} when is_map(S), is_map_key(count, S),
+                                     is_map_key(messages, S) -> {ok, S};
+                _ ->
+                    Key = "cells/" ++ Class ++ "/" ++ Id ++ "/state",
+                    case nestd_store:get(Key) of
+                        {ok, _V, S} -> {ok, S};
+                        not_found -> not_found;
+                        {error, _} = E -> E
+                    end
             end
     end.
+set_alarm(_Class, _Id, Ms) when not is_integer(Ms); Ms < 0 ->
+    {error, {invalid_alarm_ms, Ms}};
 set_alarm(Class, Id, Ms) -> gen_server:call(?MODULE, {set_alarm, Class, Id, Ms}).
 list_resident() -> gen_server:call(?MODULE, list).
 shed(Class, Id) -> shed("default", Class, Id).
@@ -75,6 +83,7 @@ delete_cell(App, Class, Id) ->
                          _ -> "apps/" ++ App ++ "/cells/" ++ Class ++ "/" ++ Id end,
     Keys = nestd_store:list(Prefix),
     [nestd_store:delete(K) || K <- Keys],
+    _ = (catch nestd_waker:delete_hint(Class, Id)),
     {ok, length(Keys)}.
 %% Superseded epoch state keys eligible for GC (dry-run, no delete).
 gc_dry_run() ->
@@ -84,20 +93,29 @@ gc_dry_run() ->
 init([]) -> reg_table(), {ok, #{}}.
 
 handle_call({send, App, C, I, Msg}, _From, M) ->
-    {Pid, M2} = ensure({App, C, I}, M),
-    {reply, nestd_cell:message(Pid, Msg), touch({App, C, I}, M2)};
+    case ensure({App, C, I}, M) of
+        {ok, Pid, M2} ->
+            {reply, nestd_cell:message(Pid, Msg), touch({App, C, I}, M2)};
+        {error, Reason, M2} -> {reply, {error, Reason}, M2}
+    end;
 handle_call({get_state, App, C, I}, _From, M) ->
-    {Pid, M2} = ensure({App, C, I}, M),
-    {reply, nestd_cell:get_state(Pid), touch({App, C, I}, M2)};
+    case ensure({App, C, I}, M) of
+        {ok, Pid, M2} ->
+            {reply, nestd_cell:get_state(Pid), touch({App, C, I}, M2)};
+        {error, Reason, M2} -> {reply, {error, Reason}, M2}
+    end;
 handle_call({set_alarm, C, I, Ms}, _From, M) ->
-    {Pid, M2} = ensure({"default", C, I}, M),
-    nestd_cell:set_alarm(Pid, Ms), {reply, ok, M2};
+    case ensure({"default", C, I}, M) of
+        {ok, Pid, M2} ->
+            nestd_cell:set_alarm(Pid, Ms), {reply, ok, M2};
+        {error, Reason, M2} -> {reply, {error, Reason}, M2}
+    end;
 handle_call(list, _From, M) ->
     {reply, [{C, I} || {{"default", C, I}, _} <- maps:to_list(M)], M};
 handle_call({shed, Key}, _From, M) ->
     case maps:get(Key, M, none) of
         none -> {reply, {ok, 0}, M};
-        {Pid, _} -> nestd_cell:shed(Pid),
+        {Pid, _} -> shed_wait(Pid),
                     case ets:info(?REG) of undefined -> ok;
                         _ -> ets:delete(?REG, Key) end,
                     {reply, {ok, 1}, maps:remove(Key, M)}
@@ -105,9 +123,18 @@ handle_call({shed, Key}, _From, M) ->
 handle_call({shed_idle, N}, _From, M) ->
     Sorted = lists:sort([{Ts, Key} || {Key, {_Pid, Ts}} <- maps:to_list(M)]),
     Victims = lists:sublist(Sorted, N),
-    [nestd_cell:shed(element(1, maps:get(Key, M))) || {_, Key} <- Victims],
+    [shed_wait(element(1, maps:get(Key, M))) || {_, Key} <- Victims],
     M2 = lists:foldl(fun({_, Key}, Acc) -> maps:remove(Key, Acc) end, M, Victims),
     {reply, {ok, length(Victims)}, M2}.
+
+%% Shed and wait for terminate-time persist to finish, so
+%% delete/GC cannot race a recreating persist.
+shed_wait(Pid) ->
+    Ref = erlang:monitor(process, Pid),
+    nestd_cell:shed(Pid),
+    receive {'DOWN', Ref, process, Pid, _} -> ok
+    after 5000 -> erlang:demonitor(Ref, [flush]), ok
+    end.
 
 handle_cast(_, M) -> {noreply, M}.
 handle_info({'DOWN', _Ref, process, Pid, _}, M) ->
@@ -121,14 +148,19 @@ handle_info(_, M) -> {noreply, M}.
 ensure(Key = {App, C, I}, M) ->
     case maps:get(Key, M, none) of
         none ->
-            {ok, Pid} = nestd_cell:start_link(App, C, I),
-            %% Unlink: a cell crash must not take the router down;
-            %% the monitor below cleans the registry entry.
-            unlink(Pid),
-            erlang:monitor(process, Pid),
-            reg_table(), ets:insert(?REG, {Key, Pid}),
-            {Pid, M#{Key => {Pid, now_mono()}}};
-        {Pid, _} -> {Pid, M}
+            %% Cell init claims ownership; owned_by refuses here.
+            case nestd_cell:start(App, C, I) of
+                {ok, Pid} ->
+                    erlang:monitor(process, Pid),
+                    reg_table(), ets:insert(?REG, {Key, Pid}),
+                    {ok, Pid, M#{Key => {Pid, now_mono()}}};
+                {error, {shutdown, {ownership_refused, Reason}}} ->
+                    {error, Reason, M};
+                {error, {ownership_refused, Reason}} ->
+                    {error, Reason, M};
+                {error, Reason} -> {error, Reason, M}
+            end;
+        {Pid, _} -> {ok, Pid, M}
     end.
 
 touch(Key, M) ->

@@ -21,14 +21,15 @@ Measured: warm cell p50 0.176 ms, 10,000 cells + 2,000 WS across
 3 nodes on one bucket, owner-kill takeover epoch 1→2 in 29 ms
 with acked writes present (SOAK.md, BENCHMARK.md).
 
-## Status (1.2.0)
+## Status (1.2.1 deep-audit pass)
 
 - Parity vs celld feature list: 87/87 in Docker/Ubuntu scope
-  (COMPARISON.md). Tests: 183 + 87 parity; test-cmds 62/62.
-- Security defaults: operator + data auth on, generated/env
-  secret, 127.0.0.1 binds, compose secrets required, WS
-  token+origin, strict HTTP parsing, rate/backpressure/breaker
-  wired (BUGS.md, 14/14 regression tests).
+  (COMPARISON.md). Tests: 205 + 87 parity; test-cmds 62/62. Parity cases are mostly module-load + named evidence (honest label in PARITY.md).
+- Security defaults: separate data token vs operator secret
+  (>=16, distinct, fail-closed boot), hardened containers,
+  ownership claim/guarded persist/self-fence, fsync store,
+  127.0.0.1 binds, compose secrets required (BUGS.md audit
+  table, 22 v11 regression tests).
 - Fleet soak, group-commit output gate, thin CLI client,
   SQL batch/pool included.
 

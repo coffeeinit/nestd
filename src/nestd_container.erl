@@ -18,7 +18,7 @@
          pause/1, unpause/1, sleep/1, wake/1, wake/2,
          snapshot/1, snapshot/2, restore_snapshot/1,
          status/1, list/0, firewall_rules/1, private_ranges/0,
-         validate_config/1, backends/0]).
+         validate_config/1, backends/0, hardened_config/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -define(CALL_TIMEOUT, 180000).
@@ -79,31 +79,101 @@ firewall_rules(Config) ->
      ++ [<<"    ", R/binary>> || R <- DenyPrivate ++ AllowRules ++ InternetRule]
      ++ [<<"  }">>, <<"}">>].
 
+%% Strict IP:port only: a hostname or metacharacters in an nft
+%% rule would be rule injection. Invalid entries become comments.
 allow_rule(Entry) when is_binary(Entry) ->
     case binary:split(Entry, <<":">>, [global]) of
         [Host, Port] ->
-            <<"ip daddr ", Host/binary, " tcp dport ", Port/binary,
-              " accept # ", Entry/binary>>;
-        _ -> <<"# invalid allow entry ", Entry/binary>>
+            case {inet:parse_address(binary_to_list(Host)),
+                  (catch binary_to_integer(Port))} of
+                {{ok, {_, _, _, _}}, P} when is_integer(P), P > 0, P =< 65535 ->
+                    case integer_to_binary(P) =:= Port of
+                        true ->
+                            <<"ip daddr ", Host/binary, " tcp dport ",
+                              Port/binary, " accept">>;
+                        false -> <<"# invalid allow entry">>
+                    end;
+                _ -> <<"# invalid allow entry">>
+            end;
+        _ -> <<"# invalid allow entry">>
     end;
 allow_rule(Entry) -> allow_rule(list_to_binary(Entry)).
 
+%% Privileged container options are operator-only: rejected
+%% unless Config has operator => true, app env
+%% container_operator_opts=true, or NESTD_CONTAINER_OPERATOR_OPTS=1.
+%% Fake backend is test-only: refused unless NESTD_ALLOW_FAKE=1.
+operator_opts_allowed(Config) ->
+    maps:get(operator, Config, false) =:= true orelse
+    application:get_env(nestd, container_operator_opts, false) =:= true orelse
+    os:getenv("NESTD_CONTAINER_OPERATOR_OPTS") =:= "1".
+privileged_keys() ->
+    [binds, cap_add, networks, host_config, dns, docker_socket,
+     privileged, security_opt, extra_hosts, hostname].
 validate_config(Config) ->
     Backend = backend_of(Config),
     Checks = [{vcpu, maps:get(vcpu, Config, 1),
-               fun(V) -> V >= 1 andalso V =< 32 end},
+               fun(V) -> is_number(V) andalso V >= 1 andalso V =< 32 end},
               {mem_mib, maps:get(mem_mib, Config, 512),
-               fun(V) -> V >= 64 andalso V =< 65536 end},
+               fun(V) -> is_number(V) andalso V >= 64 andalso V =< 65536 end},
               {max_instances, maps:get(max_instances, Config, 1),
-               fun(V) -> V >= 1 end},
+               fun(V) -> is_integer(V) andalso V >= 1 end},
               {backend, Backend,
                fun(V) -> lists:member(V, backends()) end}],
     Bad = [K || {K, V, F} <- Checks, not F(V)],
-    case Bad of
-        [] -> ok;
-        [backend] -> {error, {unsupported_backend, Backend}};
-        _ -> {error, {invalid_config, Bad}}
+    Priv = case operator_opts_allowed(Config) of
+               true -> [];
+               false ->
+                   [K || K <- privileged_keys(), maps:is_key(K, Config)] ++
+                   case maps:get(network_mode, Config, none) of
+                       none -> [];
+                       "none" -> [];
+                       <<"none">> -> [];
+                       _ -> [network_mode]
+                   end
+           end,
+    FakeBad = Backend =:= fake andalso os:getenv("NESTD_ALLOW_FAKE") =/= "1",
+    if Bad =/= [] ->
+           case Bad of
+               [backend] -> {error, {unsupported_backend, Backend}};
+               _ -> {error, {invalid_config, Bad}}
+           end;
+       Priv =/= [] ->
+           {error, {operator_opts_required, lists:usort(Priv)}};
+       FakeBad ->
+           {error, {fake_backend_disabled, set_NESTD_ALLOW_FAKE_1_for_tests}};
+       true -> ok
     end.
+
+%% Secure create defaults applied over user config: network none,
+%% cap_drop ALL, no-new-privileges, pids limit, vcpu/mem translated,
+%% published ports bound to 127.0.0.1 unless operator supplied host_ip.
+hardened_config(Config) ->
+    Ports = [case P of
+                 {H, C} -> #{host => H, container => C,
+                             host_ip => "127.0.0.1"};
+                 {H, C, Proto} -> #{host => H, container => C,
+                                    proto => Proto,
+                                    host_ip => "127.0.0.1"};
+                 M when is_map(M) ->
+                     case maps:is_key(host_ip, M) of
+                         true -> M;
+                         false -> M#{host_ip => "127.0.0.1"}
+                     end
+             end || P <- maps:get(ports, Config, [])],
+    Base = #{network_mode => maps:get(network_mode, Config, "none"),
+             cap_drop => maps:get(cap_drop, Config, ["ALL"]),
+             security_opt => maps:get(security_opt, Config,
+                                      ["no-new-privileges:true"]),
+             pids_limit => maps:get(pids_limit, Config, 256),
+             memory_bytes => maps:get(memory_bytes, Config,
+                               round(maps:get(mem_mib, Config, 512)
+                                     * 1048576)),
+             nano_cpus => maps:get(nano_cpus, Config,
+                            round(maps:get(vcpu, Config, 1)
+                                  * 1000000000)),
+             ports => Ports},
+    maps:merge(Config, Base).
 
 init([]) -> {ok, #{instances => #{}}}.
 
@@ -247,10 +317,13 @@ boot(Name, Config) ->
 
 boot_docker(Name, Config, Runtime) ->
     Opts = docker_opts(Config, Runtime),
+    Hard = hardened_config(Config),
     Create = maps:with([cmd, entrypoint, env, labels, ports, network_mode,
                         networks, working_dir, user, binds, memory,
+                        memory_bytes, mem_mib, vcpu, pids_limit,
+                        security_opt, host_config,
                         nano_cpus, cpus, read_only_rootfs, cap_drop,
-                        cap_add, dns, restart, stop_timeout], Config),
+                        cap_add, dns, restart, stop_timeout], Hard),
     Image = maps:get(image, Config, "alpine:latest"),
     Create2 = Create#{image => Image,
                       name => maps:get(docker_name, Config, Name)},

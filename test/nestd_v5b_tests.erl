@@ -121,6 +121,7 @@ bucket_backend_body(Endpoint) ->
                  nestd_fleet:claim_cell(Class, Id, NodeB)),
     %% Gate-proven write epoch 1: proof + ownership re-read are
     %% bucket GETs; reply released only after both pass.
+    application:set_env(nestd, node_id, NodeA, [{persistent, true}]),
     Data1 = #{count => 1},
     ?assertEqual({ok, ack1},
                  nestd_fleet:write_state_proven(Class, Id, 1, Data1,
@@ -136,6 +137,7 @@ bucket_backend_body(Endpoint) ->
     ?assertEqual({error, {stale_epoch, 1, 2}},
                  nestd_fleet:write_state_proven(
                    Class, Id, 1, #{count => 666}, never_released)),
+    application:set_env(nestd, node_id, NodeB, [{persistent, true}]),
     Data2 = #{count => 2},
     ?assertEqual({ok, ack2},
                  nestd_fleet:write_state_proven(Class, Id, 2, Data2,

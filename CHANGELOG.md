@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.2.1 (2026-12-22) — deep-audit fix pass
+
+- Auth: separate `NESTD_DATA_TOKEN` (Bearer/WS) vs operator
+  secret (CLI signing); short/equal secrets fail boot; generic
+  401; WS masking/fragment cap/segment validation.
+- Containers hardened by default (network none, cap-drop ALL,
+  no-new-privileges, pids, loopback ports); privileged opts need
+  operator flag; fake backend needs `NESTD_ALLOW_FAKE=1`.
+- Ownership wired: claim on activation, epoch-guarded persist,
+  renew TTL/3, self-fence; acked-watermark reads (no stale
+  resurrection); store fsync + atomic CAS-create + typed corrupt.
+- SQL atomic base generation + CRC log + locked mutations + tx
+  optimistic abort; queue file lock + unknown-ack errors;
+  waker fleet hints fire-then-delete idempotent; KV tombstone
+  LWW; deploy CAS generation + sha verify; backup excludes
+  operator secret, restore empty-dir only; S3 missing-ETag
+  ambiguous, 409 conflict, key encoding; gate epoch join +
+  proof timeout + worker-DOWN notify; sqlite never re-executes
+  ambiguous timeouts.
+- Infra: compose bind/loopback + SeaweedFS healthcheck, CI
+  compose/docker/verify jobs, publish guards, Dockerfile
+  non-root, systemd unit, full Apache LICENSE, escript beam
+  allowlist, parity honest labels, bench fail-on-violation.
+- Tests: +22 v11 audit regressions (205 total), parity 87/87,
+  test-cmds 62/62. Bench regenerated 2026-12-22 (fsync costs
+  now included; warm p50 0.874 ms / p99 19.9 ms, not comparable
+  to celld published numbers).
+
 ## 1.2.0 (2026-12-22) — engine only
 
 - Fleet soak script, group-commit output gate, thin CLI default,

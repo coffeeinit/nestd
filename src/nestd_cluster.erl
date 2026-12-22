@@ -496,6 +496,7 @@ scenario_peers_up(Dir, Class, Id, A, B) ->
     %% Acked epoch-1 guarded data survived the kill in the store.
     Epoch1State = nestd_store:get(nestd_fleet:state_key(Class, Id, 1)),
     expect(case Epoch1State of
+               {ok, _Ver, {nestd_acked, 1, AckedData}} -> true;
                {ok, _Ver, AckedData} -> true;
                _ -> false
            end, acked_write_present, Epoch1State),

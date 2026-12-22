@@ -4,13 +4,18 @@ Exact same-to-same BEHAVIOUR audit. Not code, not Cloudflare product
 names/API. Clean-room, generic terms, no V8 by Jana decision.
 Sources: celld 0.6.3 README/docs/crates, research 01-04, Nestd code.
 
-## Headline (v1.0.0, locked scope: Ubuntu only, Docker only)
+## Headline (v1.2.1, locked scope: Ubuntu only, Docker only)
+
+Honest label: most parity cases are module-load + named-evidence
+checks pointing at the unit suite / soak / verify scripts, not 87
+independent live proofs. `parity_tests:run()` errors when
+partial/unproven > 0.
 
 - Checklist items: **87**
 - v1.0.0: PASS **82**, BETTER **5**, PARTIAL **0**, UNPROVEN **0**,
   MISSING **0**, CUT **0**
 - **Matched+better: 87/87 = 100%** in locked scope.
-- Tests v1.0.0: 155 unit/conformance + 87 parity cases, all pass
+- Tests v1.2.1: 205 unit/conformance + 87 parity cases, all pass
   (`make test`, OTP 25, Ubuntu 24.04 host; CI ubuntu-latest OTP 25/26).
 - Scope change v1.0.0 (Jana locked): microVM backend removed
   entirely, container isolation = Docker only (Podman compat

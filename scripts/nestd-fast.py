@@ -1,23 +1,41 @@
 #!/usr/bin/env python3
-"""Thin nestd CLI client (v1.2.0 default fast path).
+"""Thin nestd CLI client (fast path).
 One python3 process, stdlib only: POST /operator/cli, HMAC sign
 with NESTD_OPERATOR_SECRET or $NESTD_STORE_DIR/operator.secret.
-Falls back to ./bin/nestd escript when daemon unreachable."""
-import hashlib, hmac, json, os, sys, time, urllib.request, uuid
+Falls back to ./bin/nestd escript ONLY on connect-refused before
+sending (daemon not running). Any HTTP response/timeout after
+send is a hard error: the command may already have executed.
+NESTD_DAEMON=0 forces the escript path."""
+import errno, hashlib, hmac, json, os, socket, sys, time, urllib.error
+import urllib.request, uuid
+
+def fallback(root, argv):
+    os.execv(os.path.join(root, "bin", "nestd"), ["nestd"] + argv)
 
 def main(argv):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if not argv or argv[0] in ("dev", "help", "--help"):
-        os.execv(os.path.join(root, "bin", "nestd"),
-                 ["nestd"] + (argv or ["help"]))
+        fallback(root, argv or ["help"])
+    if os.environ.get("NESTD_DAEMON") == "0":
+        fallback(root, argv)
     port = os.environ.get("NESTD_HTTP_PORT", "8787")
+    # Probe connect first: refused = daemon absent, safe fallback.
+    try:
+        probe = socket.create_connection(("127.0.0.1", int(port)), 0.25)
+        probe.close()
+    except ConnectionRefusedError:
+        fallback(root, argv)
+    except OSError as e:
+        print(f"error: daemon connect: {e}", file=sys.stderr)
+        return 1
     body = json.dumps({"args": argv}).encode()
     headers = {"Content-Type": "application/json"}
     secret = os.environ.get("NESTD_OPERATOR_SECRET")
     if not secret:
         store = os.environ.get("NESTD_STORE_DIR", os.path.join(root, "data"))
         try:
-            secret = open(os.path.join(store, "operator.secret")).read().strip()
+            with open(os.path.join(store, "operator.secret")) as f:
+                secret = f.read().strip()
         except OSError:
             secret = None
     if secret:
@@ -32,13 +50,22 @@ def main(argv):
         f"http://127.0.0.1:{port}/operator/cli", data=body, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
+            status = resp.status
             r = json.load(resp)
-    except Exception:
-        os.execv(os.path.join(root, "bin", "nestd"), ["nestd"] + argv)
+    except urllib.error.HTTPError as e:
+        print(f"error: http {e.code}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        # Timeout/reset after send: never re-run standalone.
+        print(f"error: daemon request failed: {e}", file=sys.stderr)
+        return 1
+    if status != 200:
+        print(f"error: http {status}", file=sys.stderr)
+        return 1
     if r.get("ok"):
         print(r.get("output", ""))
         return 0
-    print("error:", r.get("error", ""))
+    print("error:", r.get("error", ""), file=sys.stderr)
     return 1
 
 if __name__ == "__main__":

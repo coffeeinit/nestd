@@ -53,13 +53,21 @@ conn_count(Delta) ->
     ets:update_counter(nestd_http_conns, count, Delta, {count, 0}).
 
 handle_conn(Sock) ->
-    case recv_request(Sock, <<>>) of
+    T0 = erlang:monotonic_time(millisecond),
+    Deadline = T0 + application:get_env(nestd, http_deadline_ms, 30000),
+    case recv_request(Sock, <<>>, Deadline) of
         {ok, Method, Path, Headers, Body} ->
             catch nestd_telemetry:inc(http_requests),
             {Code, CType, Resp} = route(Method, Path, Headers, Body),
+            Route = hd(segments(hd(binary:split(Path, <<"?">>))) ++ [<<>>]),
+            catch nestd_telemetry:inc({http_route, Route, Code}),
+            catch nestd_telemetry:observe(
+                    http_duration_ms,
+                    erlang:monotonic_time(millisecond) - T0),
             gen_tcp:send(Sock, ["HTTP/1.1 ", integer_to_binary(Code),
                                 " ", status_text(Code),
                                 "\r\nContent-Type: ", CType,
+                                "\r\nX-Content-Type-Options: nosniff",
                                 "\r\nContent-Length: ",
                                 integer_to_binary(byte_size(Resp)),
                                 "\r\nConnection: close\r\n\r\n", Resp]);
@@ -69,22 +77,27 @@ handle_conn(Sock) ->
         {error, bad_request} ->
             gen_tcp:send(Sock, "HTTP/1.1 400 Bad Request\r\n"
                                "Content-Type: application/json\r\n"
+                               "X-Content-Type-Options: nosniff\r\n"
                                "Content-Length: 21\r\nConnection: close\r\n\r\n"
                                "{\"error\":\"bad_request\"}");
         _ -> ok
     end,
     gen_tcp:close(Sock).
 
-recv_request(Sock, Acc) ->
+%% Separate header cap (64 KiB) and body cap (max_body_bytes),
+%% one total deadline for head+body (slow-loris bounded).
+recv_request(Sock, Acc, Deadline) ->
     case binary:split(Acc, <<"\r\n\r\n">>) of
-        [Head, Body] ->
+        [Head, Body] when byte_size(Head) =< 65536 ->
             case content_length(Head) of
                 {error, bad_request} -> {error, bad_request};
-                Len -> recv_body(Sock, Acc, Head, Body, Len)
+                Len -> recv_body(Sock, Head, Body, Len, Deadline)
             end;
-        _ -> recv_more(Sock, Acc)
+        [_Head, _Body] -> {error, bad_request};
+        _ when byte_size(Acc) > 65536 -> {error, bad_request};
+        _ -> recv_more(Sock, Acc, Deadline, header)
     end.
-recv_body(Sock, Acc, Head, Body, Len) ->
+recv_body(Sock, Head, Body, Len, Deadline) ->
     MaxBody = application:get_env(nestd, max_body_bytes, 67108864),
     Lines = binary:split(Head, <<"\r\n">>, [global]),
     if Len > MaxBody -> {error, body_too_large};
@@ -104,14 +117,25 @@ recv_body(Sock, Acc, Head, Body, Len) ->
                            end;
                        _ -> {error, bad_request}
                    end;
-               false -> recv_more(Sock, Acc)
+               false ->
+                   case recv_chunk(Sock, Deadline) of
+                       {ok, Data} ->
+                           recv_body(Sock, Head, <<Body/binary, Data/binary>>,
+                                     Len, Deadline);
+                       E -> E
+                   end
            end
     end.
-recv_more(_Sock, Acc) when byte_size(Acc) > 65536 -> {error, header_too_large};
-recv_more(Sock, Acc) ->
-    case gen_tcp:recv(Sock, 0, 5000) of
-        {ok, Data} -> recv_request(Sock, <<Acc/binary, Data/binary>>);
+recv_more(Sock, Acc, Deadline, header) ->
+    case recv_chunk(Sock, Deadline) of
+        {ok, Data} -> recv_request(Sock, <<Acc/binary, Data/binary>>, Deadline);
         E -> E
+    end.
+recv_chunk(Sock, Deadline) ->
+    Remaining = Deadline - erlang:monotonic_time(millisecond),
+    case Remaining =< 0 of
+        true -> {error, timeout};
+        false -> gen_tcp:recv(Sock, 0, min(Remaining, 5000))
     end.
 parse_headers(Lines) ->
     maps:from_list([{string:lowercase(string:trim(K)), string:trim(V)}
@@ -121,8 +145,13 @@ parse_headers(Lines) ->
 %% POST/PUT without length get Len 0 and empty body -> JSON 400).
 content_length(Head) ->
     Lines = binary:split(Head, <<"\r\n">>, [global]),
-    Matches = [L || L <- Lines, binary:match(string:lowercase(L),
-                                        <<"content-length:">>) =/= nomatch],
+    Matches = [L || L <- Lines,
+                    case binary:split(L, <<":">>) of
+                        [Name, _] ->
+                            string:lowercase(string:trim(Name)) =:=
+                                <<"content-length">>;
+                        _ -> false
+                    end],
     case Matches of
         [] -> 0;
         [L] -> [_, V] = binary:split(L, <<":">>),
@@ -159,7 +188,7 @@ route(<<"GET">>, Path0, Headers, Body) ->
 route(Method, Path0, Headers, Body) -> route_general(Method, Path0, Headers, Body).
 health_body() ->
     json(200, #{status => <<"ok">>, service => <<"nestd">>,
-                version => <<"1.2.0">>,
+                version => list_to_binary(version()),
                 node => list_to_binary(nestd_fleet:node_id())}).
 route_general(Method, Path0, Headers, Body) ->
     [Path | _] = binary:split(Path0, <<"?">>),
@@ -225,9 +254,9 @@ data_auth(Method, Path, Headers, Body) ->
         true ->
             case nestd_auth:authorized(Headers, Method, Path, Body) of
                 ok -> ok;
-                {error, Reason} ->
-                    {error, json(401, #{error => <<"unauthorized">>,
-                                        reason => atom_to_binary(Reason, utf8)})}
+                {error, _Reason} ->
+                    %% Generic 401: no oracle for which check failed.
+                    {error, json(401, #{error => <<"unauthorized">>})}
             end
     end.
 operator(Method, Path, Headers, Body) ->
@@ -238,8 +267,8 @@ operator(Method, Path, Headers, Body) ->
             Now = erlang:system_time(second),
             case nestd_auth:verify(Secret, Method, Path, Body, Headers, Now) of
                 ok -> operator_run(Method, Path, Body, true);
-                {error, Reason} ->
-                    json(401, #{error => atom_to_binary(Reason, utf8)})
+                {error, _Reason} ->
+                    json(401, #{error => <<"unauthorized">>})
             end
     end.
 
@@ -264,8 +293,14 @@ route2(<<"POST">>, Segs, _Path0, Body) ->
     case Segs of
         [<<"cell">>, Class, Id, <<"message">>] ->
             Msg = msg_field(Body),
-            {ok, State} = nestd_router:send(b2l(Class), b2l(Id), Msg),
-            json(200, #{ok => true, count => maps:get(count, State)});
+            case nestd_router:send(b2l(Class), b2l(Id), Msg) of
+                {ok, State} ->
+                    json(200, #{ok => true,
+                                count => maps:get(count, State)});
+                {error, {owned_by, _, _}} ->
+                    json(409, #{error => <<"owned_by_other_node">>});
+                {error, _} -> json(503, #{error => <<"cell_unavailable">>})
+            end;
         [<<"queue">>, Name, <<"push">>] ->
             {ok, Id} = nestd_queue:push(b2l(Name), msg_field(Body)),
             json(200, #{ok => true, id => Id});
@@ -276,10 +311,16 @@ route2(<<"POST">>, Segs, _Path0, Body) ->
             end;
         [<<"queue">>, Name, <<"ack">>] ->
             Id = json_id(Body),
-            json(200, #{ok => true, result => fmt(nestd_queue:ack(b2l(Name), Id))});
+            case nestd_queue:ack(b2l(Name), Id) of
+                ok -> json(200, #{ok => true});
+                {error, unknown} -> json(404, #{error => <<"unknown_id">>})
+            end;
         [<<"queue">>, Name, <<"nack">>] ->
             Id = json_id(Body),
-            json(200, #{ok => true, result => fmt(nestd_queue:nack(b2l(Name), Id))});
+            case nestd_queue:nack(b2l(Name), Id) of
+                ok -> json(200, #{ok => true});
+                {error, unknown} -> json(404, #{error => <<"unknown_id">>})
+            end;
         [<<"pubsub">>, Topic, <<"publish">>] ->
             {ok, N} = nestd_pubsub:publish(b2l(Topic), msg_field(Body)),
             json(200, #{ok => true, delivered => N});
@@ -364,7 +405,6 @@ json_id(Body) ->
         #{<<"id">> := Id} when is_integer(Id) -> Id;
         _ -> throw(bad_json)
     end.
-fmt(Term) -> iolist_to_binary(io_lib:format("~p", [Term])).
 page_params(Path0) ->
     Query = case binary:split(Path0, <<"?">>) of
                 [_, Q] -> Q; _ -> <<>> end,
@@ -383,3 +423,10 @@ b2l(B) -> binary_to_list(B).
 handle_call(_, _From, S) -> {reply, ok, S}.
 handle_cast(_, S) -> {noreply, S}.
 handle_info(_, S) -> {noreply, S}.
+
+version() ->
+    _ = application:load(nestd),
+    case application:get_key(nestd, vsn) of
+        {ok, Vsn} -> Vsn;
+        undefined -> "unknown"
+    end.

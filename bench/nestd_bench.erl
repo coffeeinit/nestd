@@ -69,13 +69,13 @@ report(T0) ->
     row("Warm cell request p50 (1000 sends, resident)",
         "1.1 ms",
         ms_runs(WarmP50, [maps:get(p50, W) || W <- Warm]),
-        "similar: resident request, local store vs zero bucket ops",
-        verdict_ms(WarmP50, 1100)),
+        "not-comparable: resident request, local fsync store vs celld bucket/isolate",
+        "not-comparable"),
     row("Warm cell request p99",
         "7 ms",
         ms_runs(WarmP99, [maps:get(p99, W) || W <- Warm]),
         "similar",
-        verdict_ms(WarmP99, 7000)),
+        "not-comparable"),
     row("Cold activation p50 (shed, then get_state, 100 cells)",
         "not published", ms_runs(median(Cold), Cold),
         "not-comparable: local state file vs bucket restore",
@@ -98,10 +98,10 @@ report(T0) ->
                        runs_str([round(R) || R <- Hib])]),
         "not-comparable: hibernated BEAM proc vs evicted isolate",
         "not-comparable"),
-    row("Durable local ack p50 (store put, no fsync)",
+    row("Durable local ack p50 (store put, fsync tmp+dir)",
         "bucket ack ~600 ms, fleet ~25 ms",
         ms_runs(median(Ack), Ack),
-        "not-comparable: local fsync-less file ack, not bucket proof",
+        "not-comparable: local fsync file ack, not bucket proof",
         "not-comparable"),
     row("CAS claimants 50 (1 cell, distinct nodes)",
         "500 claimants, zero violations",
@@ -137,10 +137,10 @@ report(T0) ->
     row("SQL insert+select (generic table API, 200/run)",
         "not published", ops_runs(median(Sql), Sql, "insert+select/s"),
         "not-comparable", "not-comparable"),
-    row("SQL insert_batch+select (500 rows/batch, v1.2.0)",
+    row("SQL insert_batch+select (500 rows/batch, v1.2.1)",
         "not published", ops_runs(median(SqlBatch), SqlBatch, "rows/s"),
         "not-comparable", "not-comparable"),
-    row("Output gate group commit (100 replies, 5ms proof, v1.2.0)",
+    row("Output gate group commit (100 replies, 5ms proof, v1.2.1)",
         "bucket ack ~600 ms, fleet ~25 ms",
         io_lib:format("~p proofs/100 replies, ~.1f ms wall (runs ~s)",
                       [maps:get(proofs, hd(Gate)), median([maps:get(ms, G) || G <- Gate]),
@@ -173,10 +173,10 @@ report(T0) ->
     row("S3 SigV4 sign (local signing only, no HTTP)",
         "not published", ops_runs(median(S3), S3, "sign/s"),
         "not-comparable", "not-comparable"),
-    row("Docker backend start/exec", "not published", "real alpine start 299 ms via compat socket; verify-docker.sh", "not-comparable", "real"),
+    row("Docker backend start/exec", "not published", "not-measured in this run (see verify-docker.sh)", "not-comparable", "not-measured"),
     row("Fleet (multi-node cells + WS, node loss)",
         "10 nodes, 10k cells, 20k WS, 11 s tail after 2-node loss",
-        "scripts/fleet-soak.sh: 3 nodes, 10k cells, WS, kill owner (see SOAK.md)",
+        "not-measured in this run (scripts/fleet-soak.sh, see SOAK.md)",
         "not-comparable", "not-comparable"),
 
     io:format("~n## Before/after optimisation (queue + KV)~n~n"
@@ -228,8 +228,6 @@ collect3(Fun) -> [Fun(I) || I <- lists:seq(1, 3)].
 median(Xs) -> lists:nth(2, lists:sort(Xs)).
 uniq() -> integer_to_list(erlang:unique_integer([positive])).
 pct(Sorted, P) -> lists:nth(max(1, round(length(Sorted) * P)), Sorted).
-verdict_ms(Us, PublishedUs) when Us < PublishedUs -> "faster";
-verdict_ms(_, _) -> "slower".
 runs_str(Runs) ->
     string:join([integer_to_list(round(R)) || R <- Runs], "/").
 ms_runs(MedianUs, RunsUs) ->
@@ -246,6 +244,10 @@ cas_str(Runs) ->
     Winners = [maps:get(winners, R) || R <- Runs],
     Times = [maps:get(ms, R) || R <- Runs],
     Bad = lists:sum([maps:get(bad, R) || R <- Runs]),
+    case {lists:all(fun(W) -> W =:= 1 end, Winners), Bad} of
+        {true, 0} -> ok;
+        _ -> error({cas_correctness_violation, Winners, Bad})
+    end,
     io_lib:format("winners/run ~s, ~.1f ms median (runs ~s ms), "
                   "~p timeouts/exits",
                   [runs_str(Winners), median(Times),

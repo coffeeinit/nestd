@@ -3,5 +3,14 @@ data/
 *.tar.tmp
 *.restore.tmp
 .env
+nestd.yml
+operator.secret
+**/operator.secret
+release/
+*.zip
+*.snap
+*.bundle
 erl_crash.dump
 *.dump
+__pycache__/
+*.pyc

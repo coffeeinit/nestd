@@ -30,29 +30,34 @@ decode(L) when is_list(L) -> decode(iolist_to_binary(L)).
 skip(<<C, R/binary>>) when C =:= $\s; C =:= $\n; C =:= $\r; C =:= $\t -> skip(R);
 skip(B) -> B.
 
-value(<<${, R/binary>>) -> object(skip(R), #{});
-value(<<$[, R/binary>>) -> array(skip(R), []);
-value(<<$", R/binary>>) -> string(R, <<>>);
-value(<<"true", R/binary>>) -> {true, R};
-value(<<"false", R/binary>>) -> {false, R};
-value(<<"null", R/binary>>) -> {null, R};
-value(B) -> number(B, <<>>).
+value(B) -> value(B, 0).
+value(<<${, R/binary>>, D) when D < 100 -> object(skip(R), #{}, D);
+value(<<$[, R/binary>>, D) when D < 100 -> array(skip(R), [], D);
+value(<<$", R/binary>>, _D) -> string(R, <<>>);
+value(<<"true", R/binary>>, _D) -> {true, R};
+value(<<"false", R/binary>>, _D) -> {false, R};
+value(<<"null", R/binary>>, _D) -> {null, R};
+value(B, _D) -> number(B, <<>>).
 
-object(<<$}, R/binary>>, M) -> {M, R};
-object(<<$", R/binary>>, M) ->
+object(<<$}, R/binary>>, M, _D) -> {M, R};
+object(<<$", R/binary>>, M, D) ->
     {K, R1} = string(R, <<>>),
+    case maps:is_key(K, M) of
+        true -> error({duplicate_json_key, K});
+        false -> ok
+    end,
     <<$:, R2/binary>> = skip(R1),
-    {V, R3} = value(skip(R2)),
+    {V, R3} = value(skip(R2), D + 1),
     case skip(R3) of
-        <<$,, R4/binary>> -> object(skip(R4), M#{K => V});
+        <<$,, R4/binary>> -> object(skip(R4), M#{K => V}, D);
         <<$}, R4/binary>> -> {M#{K => V}, R4}
     end.
 
-array(<<$], R/binary>>, Acc) -> {lists:reverse(Acc), R};
-array(B, Acc) ->
-    {V, R} = value(B),
+array(<<$], R/binary>>, Acc, _D) -> {lists:reverse(Acc), R};
+array(B, Acc, D) ->
+    {V, R} = value(B, D + 1),
     case skip(R) of
-        <<$,, R2/binary>> -> array(skip(R2), [V | Acc]);
+        <<$,, R2/binary>> -> array(skip(R2), [V | Acc], D);
         <<$], R2/binary>> -> {lists:reverse([V | Acc]), R2}
     end.
 
@@ -72,6 +77,8 @@ string(<<$\\, C, R/binary>>, Acc) ->
     Ch = case C of $" -> $"; $\\ -> $\\; $/ -> $/; $n -> $\n; $r -> $\r;
                    $t -> $\t; $b -> $\b; $f -> $\f end,
     string(R, <<Acc/binary, Ch>>);
+string(<<C, _R/binary>>, _Acc) when C < 16#20 ->
+    error(control_char_in_json_string);
 string(<<C/utf8, R/binary>>, Acc) -> string(R, <<Acc/binary, C/utf8>>).
 
 hex4(A, B, C, D) -> (hex(A) bsl 12) bor (hex(B) bsl 8) bor (hex(C) bsl 4) bor hex(D).

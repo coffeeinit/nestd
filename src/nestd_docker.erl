@@ -257,20 +257,41 @@ build_create_body(Config) ->
             {ok, {maps:get(name, Config, none), Body}}
     end.
 
+%% Secure defaults (v1.2.1): network none, cap_drop ALL,
+%% no-new-privileges, pids limit, ports on 127.0.0.1 (see ports/1).
+%% Explicit config / raw host_config (operator API) still wins.
 host_config(Config, Bindings) ->
     H0 = case maps:size(Bindings) of
              0 -> #{};
              _ -> #{<<"PortBindings">> => Bindings}
          end,
-    H1 = put_opt(H0, <<"NetworkMode">>,
-                 opt_bin(Config, network_mode)),
+    H1 = H0#{<<"NetworkMode">> =>
+                 case opt_bin(Config, network_mode) of
+                     none -> <<"none">>; NM -> NM end,
+             <<"CapDrop">> =>
+                 case bin_list(maps:get(cap_drop, Config, none)) of
+                     none -> [<<"ALL">>]; CD -> CD end,
+             <<"SecurityOpt">> =>
+                 case bin_list(maps:get(security_opt, Config, none)) of
+                     none -> [<<"no-new-privileges:true">>]; SO -> SO end,
+             <<"PidsLimit">> => maps:get(pids_limit, Config, 256)},
     H2 = put_opt(H1, <<"Binds">>, bin_list(maps:get(binds, Config, none))),
-    H3 = put_opt(H2, <<"Memory">>, maps:get(memory_bytes, Config, none)),
+    Memory = case {maps:get(memory_bytes, Config, none),
+                   maps:get(memory, Config, none),
+                   maps:get(mem_mib, Config, none)} of
+                 {MB, _, _} when is_integer(MB) -> MB;
+                 {_, M, _} when is_integer(M) -> M;
+                 {_, _, MiB} when is_number(MiB) -> round(MiB * 1048576);
+                 _ -> none
+             end,
+    H3 = put_opt(H2, <<"Memory">>, Memory),
     NanoCpus = case {maps:get(nano_cpus, Config, none),
-                     maps:get(cpus, Config, none)} of
-                   {none, none} -> none;
-                   {N, _} when is_integer(N) -> N;
-                   {none, C} -> round(C * 1000000000)
+                     maps:get(cpus, Config, none),
+                     maps:get(vcpu, Config, none)} of
+                   {N, _, _} when is_integer(N) -> N;
+                   {_, C, _} when is_number(C) -> round(C * 1000000000);
+                   {_, _, V} when is_number(V) -> round(V * 1000000000);
+                   _ -> none
                end,
     H4 = put_opt(H3, <<"NanoCpus">>, NanoCpus),
     %% Privileged only when explicitly true; absent means daemon
@@ -281,12 +302,10 @@ host_config(Config, Bindings) ->
          end,
     H6 = put_opt(H5, <<"ReadonlyRootfs">>,
                  maps:get(read_only_rootfs, Config, none)),
-    H7 = put_opt(H6, <<"CapDrop">>,
-                 bin_list(maps:get(cap_drop, Config, none))),
+    H7 = H6,
     H8 = put_opt(H7, <<"CapAdd">>,
                  bin_list(maps:get(cap_add, Config, none))),
-    H9 = put_opt(H8, <<"SecurityOpt">>,
-                 bin_list(maps:get(security_opt, Config, none))),
+    H9 = H8,
     H10 = put_opt(H9, <<"Dns">>, bin_list(maps:get(dns, Config, none))),
     H11 = put_opt(H10, <<"ExtraHosts">>,
                   bin_list(maps:get(extra_hosts, Config, none))),
@@ -303,11 +322,11 @@ ports(Ports) ->
               {Host, Cont, Proto, HostIp} = port_spec(P),
               Key = <<(integer_to_binary(Cont))/binary, "/",
                       (to_bin(Proto))/binary>>,
-              Binding0 = #{<<"HostPort">> => integer_to_binary(Host)},
-              Binding = case HostIp of
-                            none -> Binding0;
-                            _ -> Binding0#{<<"HostIp">> => to_bin(HostIp)}
-                        end,
+              Binding = #{<<"HostPort">> => integer_to_binary(Host),
+                          <<"HostIp">> => case HostIp of
+                                              none -> <<"127.0.0.1">>;
+                                              _ -> to_bin(HostIp)
+                                          end},
               {Exp#{Key => #{}}, Bind#{Key => [Binding]}}
       end, {#{}, #{}}, Ports).
 
@@ -849,9 +868,13 @@ create_fence(FenceOpts, Opts) ->
                 {error, {docker_api, 409, _}} ->
                     case network_inspect(maps:get(name, Fence), Opts) of
                         {ok, Info} ->
-                            {ok, Fence#{network_id =>
-                                            maps:get(<<"Id">>, Info, <<>>),
-                                        existing => true}};
+                            case verify_existing_fence(Fence, Info) of
+                                ok ->
+                                    {ok, Fence#{network_id =>
+                                                    maps:get(<<"Id">>, Info, <<>>),
+                                                existing => true}};
+                                {error, _} = E -> E
+                            end;
                         {error, _} = E -> E
                     end;
                 {error, _} = E -> E
@@ -1059,3 +1082,32 @@ to_list(B) when is_binary(B) -> binary_to_list(B);
 to_list(L) when is_list(L) -> L;
 to_list(A) when is_atom(A) -> atom_to_list(A);
 to_list(I) when is_integer(I) -> integer_to_list(I).
+
+%% A 409 name collision is only adopted when the existing network
+%% really is the fence we asked for: Internal, Driver and (when
+%% requested) subnet must match, else typed mismatch (an attacker
+%% or stale non-internal network must not be silently adopted).
+verify_existing_fence(Fence, Info) ->
+    NetCfg = maps:get(network_create, Fence),
+    WantInternal = maps:get(internal, NetCfg, true),
+    WantDriver = to_bin(maps:get(driver, NetCfg, bridge)),
+    GotInternal = maps:get(<<"Internal">>, Info, false),
+    GotDriver = maps:get(<<"Driver">>, Info, <<>>),
+    SubnetOk = case maps:get(subnet, NetCfg, none) of
+                   none -> true;
+                   Want ->
+                       Ipam = maps:get(<<"IPAM">>, Info, #{}),
+                       Cfgs = maps:get(<<"Config">>, Ipam, []),
+                       lists:any(fun(C) ->
+                                     maps:get(<<"Subnet">>, C, <<>>) =:= to_bin(Want)
+                                 end, Cfgs)
+               end,
+    case {GotInternal =:= WantInternal, GotDriver =:= WantDriver, SubnetOk} of
+        {true, true, true} -> ok;
+        _ -> {error, {fence_conflict_mismatch,
+                      #{want_internal => WantInternal,
+                        got_internal => GotInternal,
+                        want_driver => WantDriver,
+                        got_driver => GotDriver,
+                        subnet_ok => SubnetOk}}}
+    end.

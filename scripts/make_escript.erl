@@ -6,8 +6,13 @@
 main() -> main([]).
 
 main(_) ->
+    %% Beam allowlist: only src modules + escript entry. Test,
+    %% parity and bench beams in ebin/ never ship.
+    Allowed = ["nestd"] ++
+        [filename:basename(F, ".erl")
+         || F <- filelib:wildcard("src/*.erl")],
     Beams = [F || F <- filelib:wildcard("ebin/*.beam"),
-                  filename:basename(F) =/= "make_escript.beam"],
+                  lists:member(filename:basename(F, ".beam"), Allowed)],
     Files = [{"nestd/ebin/" ++ filename:basename(F), read(F)}
              || F <- Beams] ++
             [{"nestd/ebin/nestd.app", read("ebin/nestd.app")}],

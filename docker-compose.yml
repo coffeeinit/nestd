@@ -1,15 +1,18 @@
 # Nestd on Ubuntu + Docker: SeaweedFS (Go) S3 bucket + nestd.
-# MinIO images were removed from Docker Hub / quay anonymous pull
-# broke, so the bucket is SeaweedFS: chrislusf/seaweedfs, weed
-# server -s3. CAS (If-None-Match/If-Match) proven vs 4.59.
 #   bash scripts/run-ubuntu.sh   # generates .env secrets, compose up
-# Ports bind 127.0.0.1 only. Secrets required (fail closed):
-# NESTD_OPERATOR_SECRET + NESTD_BUCKET_SECRET, no defaults.
+# Host ports bind 127.0.0.1 only; inside the container nestd
+# binds 0.0.0.0 (NESTD_BIND) so the published loopback ports work.
+# Secrets required (fail closed), all distinct, no defaults:
+# NESTD_OPERATOR_SECRET (operator API), NESTD_DATA_TOKEN (data
+# API Bearer/WS), NESTD_BUCKET_SECRET (SeaweedFS S3).
 # Optional Docker-socket profile (nestd can start containers):
 #   docker compose --profile docker-sock up --build
 services:
   seaweedfs:
     image: chrislusf/seaweedfs:4.59
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     entrypoint: /bin/sh
     command: >-
       -c "printf '{\"identities\":[{\"name\":\"nestd\",\"credentials\":[{\"accessKey\":\"%s\",\"secretKey\":\"%s\"}],\"actions\":[\"Admin\",\"Read\",\"Write\",\"List\",\"Tagging\"]}]}'
@@ -18,25 +21,37 @@ services:
       -s3.ip.bind=0.0.0.0 -s3.port=8333 -s3.config=/tmp/s3.json"
     environment:
       NESTD_BUCKET_ACCESS: ${NESTD_BUCKET_ACCESS:-nestd}
-      NESTD_BUCKET_SECRET: ${NESTD_BUCKET_SECRET:?set NESTD_BUCKET_SECRET (run-ubuntu.sh generates .env)}
+      NESTD_BUCKET_SECRET: ${NESTD_BUCKET_SECRET:?set NESTD_BUCKET_SECRET}
     ports:
       - "127.0.0.1:8333:8333"
     volumes:
       - seaweedfs-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/ || test $$? -eq 8"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 5s
 
   nestd:
     build: .
-    image: nestd:1.2.0
+    image: nestd:1.2.1
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     depends_on:
-      - seaweedfs
+      seaweedfs:
+        condition: service_healthy
     environment:
+      NESTD_BIND: "0.0.0.0"
       NESTD_STORE_BACKEND: bucket
       NESTD_BUCKET_ENDPOINT: http://seaweedfs:8333
       NESTD_BUCKET: ${NESTD_BUCKET:-nestd}
       NESTD_BUCKET_ACCESS: ${NESTD_BUCKET_ACCESS:-nestd}
-      NESTD_BUCKET_SECRET: ${NESTD_BUCKET_SECRET:?set NESTD_BUCKET_SECRET (run-ubuntu.sh generates .env)}
+      NESTD_BUCKET_SECRET: ${NESTD_BUCKET_SECRET:?set NESTD_BUCKET_SECRET}
       NESTD_BUCKET_REGION: us-east-1
-      NESTD_OPERATOR_SECRET: ${NESTD_OPERATOR_SECRET:?set NESTD_OPERATOR_SECRET (run-ubuntu.sh generates .env)}
+      NESTD_OPERATOR_SECRET: ${NESTD_OPERATOR_SECRET:?set NESTD_OPERATOR_SECRET}
+      NESTD_DATA_TOKEN: ${NESTD_DATA_TOKEN:?set NESTD_DATA_TOKEN distinct from operator secret}
       NESTD_HTTP_PORT: "8787"
       NESTD_WS_PORT: "8788"
     ports:
@@ -49,30 +64,45 @@ services:
       interval: 2s
       timeout: 2s
       retries: 30
+      start_period: 10s
 
   nestd-docker:
     build: .
-    image: nestd:1.2.0
+    image: nestd:1.2.1
     profiles: ["docker-sock"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     depends_on:
-      - seaweedfs
+      seaweedfs:
+        condition: service_healthy
     environment:
+      NESTD_BIND: "0.0.0.0"
       NESTD_STORE_BACKEND: bucket
       NESTD_BUCKET_ENDPOINT: http://seaweedfs:8333
       NESTD_BUCKET: ${NESTD_BUCKET:-nestd}
       NESTD_BUCKET_ACCESS: ${NESTD_BUCKET_ACCESS:-nestd}
-      NESTD_BUCKET_SECRET: ${NESTD_BUCKET_SECRET:?set NESTD_BUCKET_SECRET (run-ubuntu.sh generates .env)}
+      NESTD_BUCKET_SECRET: ${NESTD_BUCKET_SECRET:?set NESTD_BUCKET_SECRET}
       NESTD_BUCKET_REGION: us-east-1
       NESTD_OPERATOR_SECRET: ${NESTD_OPERATOR_SECRET:?set NESTD_OPERATOR_SECRET}
+      NESTD_DATA_TOKEN: ${NESTD_DATA_TOKEN:?set NESTD_DATA_TOKEN distinct from operator secret}
       NESTD_HTTP_PORT: "8787"
       NESTD_WS_PORT: "8788"
       DOCKER_HOST: unix:///var/run/docker.sock
     ports:
       - "127.0.0.1:8789:8787"
+      - "127.0.0.1:8790:8788"
     volumes:
-      - nestd-data:/app/data
+      - nestd-docker-data:/app/data
       - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 10s
 
 volumes:
   seaweedfs-data:
   nestd-data:
+  nestd-docker-data:

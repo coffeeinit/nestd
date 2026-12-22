@@ -29,8 +29,12 @@ run(DbFile, Sql) ->
         Exe ->
             case pooled(DbFile, Exe, Sql) of
                 {ok, _} = Ok -> Ok;
-                {error, {sqlite_exit, _, _}} = E -> E;
-                _Fallback -> run_oneshot(DbFile, Exe, Sql)
+                {error, pool_unavailable} ->
+                    %% Pool never started: nothing was sent, the
+                    %% one-shot path is safe. Any failure AFTER
+                    %% sending is ambiguous and NEVER re-executed.
+                    run_oneshot(DbFile, Exe, Sql);
+                {error, _} = E -> E
             end
     end.
 
@@ -55,19 +59,25 @@ pooled(DbFile, Exe, Sql) ->
                   end;
               [] -> start_pool(Key, DbFile, Exe)
           end,
-    Ref = make_ref(),
-    Pid ! {self(), Ref, Sql},
-    receive
-        {Ref, Result} -> Result
-    after 10000 ->
-        exit(Pid, kill), ets:delete(?POOL, {DbFile, Slot}), {error, timeout}
+    case Pid of
+        pool_unavailable -> {error, pool_unavailable};
+        _ ->
+            Ref = make_ref(),
+            Pid ! {self(), Ref, Sql},
+            receive
+                {Ref, Result} -> Result
+            after 10000 ->
+                exit(Pid, kill),
+                ets:delete(?POOL, {DbFile, Slot}),
+                {error, {ambiguous, timeout}}
+            end
     end.
 
 start_pool(Key, DbFile, Exe) ->
     Parent = self(),
     Pid = spawn(fun() -> pool_init(Parent, DbFile, Exe) end),
     receive {Pid, ready} -> ets:insert(?POOL, {Key, Pid}), Pid
-    after 5000 -> exit(Pid, kill), spawn(fun() -> ok end)
+    after 5000 -> exit(Pid, kill), pool_unavailable
     end.
 
 pool_init(_Parent, DbFile, Exe) ->
@@ -77,6 +87,7 @@ pool_init(_Parent, DbFile, Exe) ->
     %% WAL + NORMAL sync: durable across process crash, no fsync
     %% per commit (the pooled-connection win).
     port_command(Port, "PRAGMA journal_mode=WAL;\n"
+                       "PRAGMA busy_timeout=5000;\n"
                        "PRAGMA synchronous=NORMAL;\n"
                        ".print " ?MARKER "\n"),
     _ = collect_until(Port, <<>>),
@@ -92,11 +103,15 @@ pool_loop(Port) ->
                 true ->
                     case collect_until(Port, <<>>) of
                         {ok, Out} -> From ! {Ref, {ok, Out}};
+                        {error, timeout, _Out} ->
+                            From ! {Ref, {error, {ambiguous, timeout}}},
+                            exit(sqlite_timeout);
                         {error, Code, Out} ->
                             From ! {Ref, {error, {sqlite_exit, Code, Out}}},
                             exit(sqlite_died)
                     end;
-                _ -> From ! {Ref, {error, port_dead}}, exit(port_dead)
+                _ -> From ! {Ref, {error, {ambiguous, port_dead}}},
+                     exit(port_dead)
             end,
             pool_loop(Port)
     after 300000 ->
@@ -129,6 +144,7 @@ strip_trailing_newline(Bin) ->
 run_oneshot(DbFile, Exe, Sql) ->
     Port = open_port({spawn_executable, Exe},
                      [{args, ["-batch", "-bail", DbFile,
+                              "PRAGMA busy_timeout=5000; " ++
                               binary_to_list(Sql)]},
                       binary, exit_status, stderr_to_stdout]),
     collect(Port, <<>>).
@@ -139,5 +155,5 @@ collect(Port, Acc) ->
         {Port, {exit_status, 0}} -> {ok, Acc};
         {Port, {exit_status, Code}} -> {error, {sqlite_exit, Code, Acc}}
     after 10000 ->
-        catch port_close(Port), {error, timeout}
+        catch port_close(Port), {error, {ambiguous, timeout}}
     end.

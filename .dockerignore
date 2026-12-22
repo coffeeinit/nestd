@@ -1,0 +1,13 @@
+.git
+ebin
+data
+.env
+nestd.yml
+operator.secret
+*.zip
+*.snap
+*.bundle
+erl_crash.dump
+*.dump
+__pycache__
+release

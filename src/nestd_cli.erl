@@ -79,7 +79,7 @@ dispatch(deploy_list) -> {ok, nestd_deploy:list_generations()};
 dispatch({deploy_prune, Keep}) -> nestd_deploy:prune(Keep);
 dispatch({cell_delete, C, I}) -> nestd_router:delete_cell(C, I);
 dispatch(cell_gc_dry_run) -> nestd_router:gc_dry_run();
-dispatch(version) -> {ok, "nestd 1.2.0"};
+dispatch(version) -> {ok, "nestd " ++ version()};
 dispatch({kv_get, Ns, K}) ->
     case nestd_kv:get(Ns, K) of
         {ok, V} -> {ok, V};
@@ -98,8 +98,8 @@ dispatch({queue_pull, Q}) ->
         empty -> {ok, empty};
         {ok, Id, Body} -> {ok, {Id, Body}}
     end;
-dispatch({queue_ack, Q, Id}) -> ensure_queue(), {ok, nestd_queue:ack(Q, Id)};
-dispatch({queue_nack, Q, Id}) -> ensure_queue(), {ok, nestd_queue:nack(Q, Id)};
+dispatch({queue_ack, Q, Id}) -> ensure_queue(), wrap_ok(nestd_queue:ack(Q, Id));
+dispatch({queue_nack, Q, Id}) -> ensure_queue(), wrap_ok(nestd_queue:nack(Q, Id));
 dispatch({queue_dlq, Q}) -> ensure_queue(), {ok, nestd_queue:dlq(Q)};
 dispatch({sql_tables, Db}) -> {ok, nestd_sql:tables(Db)};
 dispatch({sql_create_table, Db, T}) -> wrap(nestd_sql:create_table(Db, T));
@@ -126,6 +126,9 @@ dispatch(Other) -> {error, {not_dispatchable, Other}}.
 
 wrap(ok) -> {ok, ok};
 wrap(E) -> E.
+wrap_ok(ok) -> {ok, ok};
+wrap_ok({error, _} = E) -> E;
+wrap_ok(Other) -> {ok, Other}.
 
 ensure_queue() ->
     case whereis(nestd_queue) of
@@ -142,12 +145,47 @@ ensure_queue() ->
 %% | {error, ReasonBinary}. Runs inside the daemon: no app start,
 %% no VM boot per command (v1.2.0 daemon-client mode).
 operator_dispatch(Args) ->
+    case operator_path_allowed(Args) of
+        ok -> operator_dispatch_allowed(Args);
+        {error, _} = E ->
+            {error, iolist_to_binary(io_lib:format("~p", [E]))}
+    end.
+%% When no separate data token is configured, the operator secret
+%% doubles as the data credential: path-taking operator commands
+%% (backup/restore/deploy) are restricted to the store dir so a
+%% data-credential holder cannot read/write arbitrary paths.
+%% With NESTD_DATA_TOKEN set, operator is a distinct credential
+%% and paths are unrestricted.
+operator_path_allowed(Args) ->
+    case nestd_auth:data_token() of
+        none ->
+            Paths = case Args of
+                        ["backup", "restore", F, D] -> [F, D];
+                        ["backup", F] -> [F];
+                        ["deploy", D] when D =/= "current",
+                                           D =/= "rollback",
+                                           D =/= "list",
+                                           D =/= "prune" -> [D];
+                        _ -> []
+                    end,
+            Store = filename:absname(nestd_store:dir()),
+            case [P || P <- Paths,
+                       not lists:prefix(Store ++ "/",
+                                        filename:absname(P))] of
+                [] -> ok;
+                [Bad | _] -> {error, {path_outside_store_dir, Bad,
+                                      set_NESTD_DATA_TOKEN_to_allow}}
+            end;
+        _ -> ok
+    end.
+operator_dispatch_allowed(Args) ->
     try operator_run(Args)
     catch C:R -> {error, iolist_to_binary(
                      io_lib:format("~p:~p", [C, R]))}
     end.
 
-operator_run(["version"]) -> {ok, <<"nestd 1.2.0">>};
+operator_run(["version"]) ->
+    {ok, list_to_binary("nestd " ++ version())};
 operator_run(["help"]) -> {ok, list_to_binary(help())};
 operator_run(["diagnose"]) ->
     Key = "probe/local-" ++
@@ -156,33 +194,41 @@ operator_run(["diagnose"]) ->
     {ok, 1} = nestd_store:put_cas(Key, a, none),
     Cas = nestd_store:put_cas(Key, b, none),
     {ok, iolist_to_binary(io_lib:format(
-        "nestd 1.2.0 (daemon)~n"
+        "nestd ~s (daemon)~n"
         "local CAS probe: ~p (expect conflict)~n"
         "docker socket: ~s available: ~p~n"
         "features: ~p~n"
         "sqlite3 binary: ~p~n"
         "fleet lease: ~p accepting: ~p~n"
         "deploy generation: ~p~n"
-        "resident cells: ~p~n",
-        [Cas, nestd_docker:default_socket(), nestd_docker:available(),
+        "resident cells: ~p~n"
+        "secrets: ~p~n",
+        [version(), Cas, nestd_docker:default_socket(), nestd_docker:available(),
          nestd_features:all(), os:find_executable("sqlite3"),
          nestd_fleet:lease_status(), nestd_fleet:accepting(),
          nestd_deploy:current_generation(),
-         nestd_router:list_resident()]))};
+         nestd_router:list_resident(), nestd_secrets:diagnose()]))};
 operator_run(["alarms"]) ->
     {ok, iolist_to_binary(io_lib:format("~p", [nestd_waker:hints()]))};
 operator_run(["cell", "send", Class, Id, Msg]) ->
-    {ok, State} = nestd_router:send(Class, Id, list_to_binary(Msg)),
-    {ok, nestd_json:encode(#{ok => true,
-                             count => maps:get(count, State)})};
+    case nestd_router:send(Class, Id, list_to_binary(Msg)) of
+        {ok, State} ->
+            {ok, nestd_json:encode(#{ok => true,
+                                     count => maps:get(count, State)})};
+        {error, Reason} ->
+            {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
+    end;
 operator_run(["cell", "list"]) ->
     Resident = [[list_to_binary(C), list_to_binary(I)]
                 || {C, I} <- nestd_router:list_resident()],
     {ok, nestd_json:encode(#{status => <<"ok">>, service => <<"nestd">>,
-                             version => <<"1.2.0">>,
+                             version => list_to_binary(version()),
                              resident => Resident})};
 operator_run(["cell", "inspect", Class, Id]) ->
-    {ok, State} = nestd_router:get_state(Class, Id),
+    {ok, State} = case nestd_router:get_state(Class, Id) of
+                      {ok, S} -> {ok, S};
+                      {error, R} -> error(R)
+                  end,
     {ok, nestd_json:encode(#{count => maps:get(count, State),
                              messages => maps:get(messages, State)})};
 operator_run(["logs", Class, Id]) ->
@@ -213,6 +259,10 @@ format_output(Term) -> iolist_to_binary(io_lib:format("~p", [Term])).
 %% via POST /operator/cli (raw gen_tcp, no inets/app startup).
 %% Connect failure -> standalone fallback (previous behaviour).
 %% NESTD_DAEMON=0 forces standalone.
+%% Fallback to standalone ONLY on connect-refused before anything
+%% was sent. Any HTTP response, timeout after send, or malformed
+%% reply is a hard error (never re-run the command standalone:
+%% it may already have executed in the daemon).
 daemon_try(Args) ->
     case os:getenv("NESTD_DAEMON") of
         "0" -> fallback;
@@ -222,7 +272,8 @@ daemon_try(Args) ->
                                  [binary, {active, false}, {packet, raw}],
                                  250) of
                 {ok, Sock} -> daemon_call(Sock, Args);
-                {error, _} -> fallback
+                {error, econnrefused} -> fallback;
+                {error, Reason} -> {error, {daemon_connect, Reason}}
             end
     end.
 
@@ -235,19 +286,33 @@ daemon_call(Sock, Args) ->
          "Content-Type: application/json\r\nContent-Length: ",
          integer_to_binary(byte_size(Body)), "\r\n", Headers,
          "Connection: close\r\n\r\n", Body]),
-    ok = gen_tcp:send(Sock, Req),
-    Resp = recv_all(Sock, <<>>),
+    Result = case gen_tcp:send(Sock, Req) of
+                 ok -> recv_all(Sock, <<>>);
+                 {error, R} -> {error, {daemon_send, R}}
+             end,
     gen_tcp:close(Sock),
+    case Result of
+        {ok, Resp} -> daemon_response(Resp);
+        {error, timeout, _Partial} -> {error, daemon_timeout};
+        {error, _} = E -> E
+    end.
+
+daemon_response(Resp) ->
     case binary:split(Resp, <<"\r\n\r\n">>) of
-        [_Head, RespBody] ->
-            case (catch nestd_json:decode(RespBody)) of
-                #{<<"ok">> := true, <<"output">> := Out} ->
+        [Head, RespBody] ->
+            Status = case binary:split(Head, <<" ">>, [global]) of
+                         [_, Code | _] -> (catch binary_to_integer(Code));
+                         _ -> 0
+                     end,
+            case {Status, (catch nestd_json:decode(RespBody))} of
+                {200, #{<<"ok">> := true, <<"output">> := Out}} ->
                     io:format("~s~n", [Out]), halt(0);
-                #{<<"ok">> := false, <<"error">> := Err} ->
-                    io:format("error: ~s~n", [Err]), halt(1);
-                _ -> fallback
+                {200, #{<<"ok">> := false, <<"error">> := Err}} ->
+                    io:format(standard_error, "error: ~s~n", [Err]),
+                    halt(1);
+                _ -> {error, {daemon_bad_response, Status}}
             end;
-        _ -> fallback
+        _ -> {error, daemon_bad_response}
     end.
 
 operator_headers(Body) ->
@@ -278,7 +343,9 @@ operator_headers(Body) ->
 recv_all(Sock, Acc) ->
     case gen_tcp:recv(Sock, 0, 10000) of
         {ok, Data} -> recv_all(Sock, <<Acc/binary, Data/binary>>);
-        _ -> Acc
+        {error, closed} when Acc =/= <<>> -> {ok, Acc};
+        {error, timeout} -> {error, timeout, Acc};
+        {error, Reason} -> {error, {daemon_recv, Reason}}
     end.
 
 %% Entry: dev/help run locally; every other command tries the
@@ -288,7 +355,10 @@ main(["help"]) -> io:format("~s", [help()]), halt(0);
 main(["--help"]) -> io:format("~s", [help()]), halt(0);
 main(Args) ->
     case daemon_try(Args) of
-        fallback -> standalone_main(Args)
+        fallback -> standalone_main(Args);
+        {error, Reason} ->
+            io:format(standard_error, "error: ~p~n", [Reason]),
+            halt(1)
     end.
 
 standalone_main(["dev"]) ->
@@ -312,16 +382,18 @@ standalone_main(["diagnose"]) ->
     io:format("fleet lease: ~p accepting: ~p~n",
               [nestd_fleet:lease_status(), nestd_fleet:accepting()]),
     io:format("deploy generation: ~p~n", [nestd_deploy:current_generation()]),
-    io:format("resident cells: ~p~n", [nestd_router:list_resident()]),
+    io:format("resident cells: ~p~nsecrets: ~p~n",
+              [nestd_router:list_resident(), nestd_secrets:diagnose()]),
     halt(0);
 standalone_main(["cell", "send", Class, Id, Msg]) ->
-    io:format("~s~n", [http_post("/cell/" ++ Class ++ "/" ++ Id ++ "/message",
-                                 nestd_json:encode(#{message => list_to_binary(Msg)}))]),
-    halt(0);
+    http_cli(post, "/cell/" ++ uri_string:quote(Class) ++ "/" ++
+             uri_string:quote(Id) ++ "/message",
+             nestd_json:encode(#{message => list_to_binary(Msg)}));
 standalone_main(["cell", "list"]) ->
-    io:format("~s~n", [http_get("/health")]), halt(0);
+    http_cli(get, "/health", <<>>);
 standalone_main(["cell", "inspect", Class, Id]) ->
-    io:format("~s~n", [http_get("/cell/" ++ Class ++ "/" ++ Id ++ "/state")]), halt(0);
+    http_cli(get, "/cell/" ++ uri_string:quote(Class) ++ "/" ++
+             uri_string:quote(Id) ++ "/state", <<>>);
 standalone_main(["logs", Class, Id]) ->
     {ok, _} = application:ensure_all_started(nestd),
     [io:format("~s~n",[L]) || L <- nestd_log:tail(Class, Id, 50)], halt(0);
@@ -335,20 +407,59 @@ standalone_main(Args) ->
             case dispatch(Cmd) of
                 {ok, Output} -> io:format("~p~n", [Output]), halt(0);
                 {error, Reason} ->
-                    io:format("error: ~p~n", [Reason]), halt(1)
+                    io:format(standard_error, "error: ~p~n", [Reason]), halt(1)
             end;
         {error, _} ->
-            io:format("~s", [help()]),
+            io:format(standard_error, "~s", [help()]),
             halt(1)
     end.
 
 base() -> "http://127.0.0.1:" ++ integer_to_list(nestd_http:port()).
-http_get(Path) ->
+%% Data-route client: Bearer data token (NESTD_DATA_TOKEN, else
+%% operator secret fallback), status checked, errors to stderr
+%% with exit 1 -- never a silent success-shaped print.
+http_cli(Method, Path, Body) ->
     {ok, _} = application:ensure_all_started(inets),
-    {ok, {{_, _, _}, _, Body}} = httpc:request(base() ++ Path),
-    Body.
-http_post(Path, Json) ->
-    {ok, _} = application:ensure_all_started(inets),
-    {ok, {{_, _, _}, _, Body}} =
-        httpc:request(post, {base() ++ Path, [], "application/json", Json}, [], []),
-    Body.
+    Headers = case data_bearer() of
+                  none -> [];
+                  Token -> [{"Authorization", "Bearer " ++ Token}]
+              end,
+    Req = case Method of
+              get -> {base() ++ Path, Headers};
+              post -> {base() ++ Path, Headers,
+                       "application/json", Body}
+          end,
+    case httpc:request(Method, Req, [{timeout, 10000}],
+                       [{body_format, binary}]) of
+        {ok, {{_, Code, _}, _, Resp}} when Code >= 200, Code < 300 ->
+            io:format("~s~n", [Resp]), halt(0);
+        {ok, {{_, Code, _}, _, Resp}} ->
+            io:format(standard_error, "error: http ~p ~s~n",
+                      [Code, Resp]),
+            halt(1);
+        {error, Reason} ->
+            io:format(standard_error, "error: ~p~n", [Reason]),
+            halt(1)
+    end.
+data_bearer() ->
+    case os:getenv("NESTD_DATA_TOKEN") of
+        false ->
+            case os:getenv("NESTD_OPERATOR_SECRET") of
+                false ->
+                    Dir = os:getenv("NESTD_STORE_DIR", "data"),
+                    case file:read_file(
+                           filename:join(Dir, "operator.secret")) of
+                        {ok, Bin} -> string:trim(binary_to_list(Bin));
+                        _ -> none
+                    end;
+                S -> S
+            end;
+        T -> T
+    end.
+
+version() ->
+    _ = application:load(nestd),
+    case application:get_key(nestd, vsn) of
+        {ok, Vsn} -> Vsn;
+        undefined -> "unknown"
+    end.

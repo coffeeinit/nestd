@@ -17,7 +17,7 @@ setup() ->
     application:set_env(nestd, idle_ms, 60000, [{persistent, true}]),
     application:set_env(nestd, lease_ttl_ms, 300, [{persistent, true}]),
     application:set_env(nestd, assets_dir, Assets, [{persistent, true}]),
-    application:set_env(nestd, operator_secret, <<"test-secret">>, [{persistent, true}]),
+    application:set_env(nestd, operator_secret, <<"test-secret-0123456789">>, [{persistent, true}]),
     application:set_env(nestd, rpc_bindings, #{"agents" => "agent"}, [{persistent, true}]),
     {ok, _} = application:ensure_all_started(nestd),
     {ok, _} = application:ensure_all_started(inets),
@@ -210,7 +210,7 @@ telemetry_metrics() ->
     ?assert(binary:match(iolist_to_binary(Body), <<"test_counter">>) =/= nomatch).
 
 auth_sign_replay() ->
-    Secret = <<"test-secret">>,
+    Secret = <<"test-secret-0123456789">>,
     Ts = erlang:system_time(second),
     Nonce = <<"nonce-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
     Sig = nestd_auth:sign(Secret, <<"GET">>, <<"/operator/status">>, <<>>, Ts, Nonce),
@@ -239,15 +239,15 @@ sim_invariants() ->
 
 container_firewall() ->
     Rules = nestd_container:firewall_rules(
-        #{allow => [<<"pypi.org:443">>], enable_internet => false}),
+        #{allow => [<<"151.101.0.223:443">>], enable_internet => false}),
     Text = iolist_to_binary(lists:join(<<"\n">>, Rules)),
     ?assert(binary:match(Text, <<"policy drop">>) =/= nomatch),
     ?assert(binary:match(Text, <<"10.0.0.0/8 drop">>) =/= nomatch),
     ?assert(binary:match(Text, <<"169.254.0.0/16 drop">>) =/= nomatch),
-    ?assert(binary:match(Text, <<"pypi.org">>) =/= nomatch),
+    ?assert(binary:match(Text, <<"151.101.0.223">>) =/= nomatch),
     %% Private deny comes before allow.
     {DenyPos, _} = binary:match(Text, <<"10.0.0.0/8">>),
-    {AllowPos, _} = binary:match(Text, <<"pypi.org">>),
+    {AllowPos, _} = binary:match(Text, <<"151.101.0.223">>),
     ?assert(DenyPos < AllowPos),
     Rules2 = nestd_container:firewall_rules(#{enable_internet => true}),
     Text2 = iolist_to_binary(lists:join(<<"\n">>, Rules2)),
@@ -258,7 +258,7 @@ container_firewall() ->
     %% Default backend docker: typed unavailable without daemon.
     ?assertMatch({error, {docker_unavailable, _}},
                  nestd_container:start("testvm", #{class => "agent",
-                     docker_socket => "/tmp/no-docker-here.sock"})),
+                     operator => true, docker_socket => "/tmp/no-docker-here.sock"})),
     %% Unknown backend rejected typed; docker/podman/fake only.
     ?assertMatch({error, {unsupported_backend, bogus}},
                  nestd_container:start("testvm", #{class => "agent",
@@ -269,7 +269,7 @@ container_firewall() ->
 http_v2_routes() ->
     {ok, {{_, 200, _}, _, Health}} =
         httpc:request("http://127.0.0.1:18788/health"),
-    ?assert(binary:match(iolist_to_binary(Health), <<"1.2.0">>) =/= nomatch),
+    ?assert(binary:match(iolist_to_binary(Health), <<"1.2.1">>) =/= nomatch),
     {ok, {{_, 200, _}, _, Asset}} =
         httpc:request("http://127.0.0.1:18788/assets/index.html"),
     ?assert(binary:match(iolist_to_binary(Asset), <<"hi">>) =/= nomatch),

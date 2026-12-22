@@ -23,3 +23,43 @@ Jana's 14-bug list, each with a regression test in
 Honest limits: single shared secret (no per-user RBAC), no TLS
 termination (put a proxy in front for public exposure), rate
 limit is per route-class not per client IP yet.
+
+## Deep-audit findings (v1.2.1)
+
+Regression tests: `test/nestd_v11_tests.erl` (22 tests, a1..m).
+
+| ID | Finding | Status |
+|---|---|---|
+| A1 | Data token separate from operator secret (+fallback path restriction) | fixed |
+| A2 | Fake backend gate + backend allowlist, no list_to_atom | fixed |
+| A3 | Container hardened defaults, operator opts, loopback ports | fixed |
+| A4 | Short/empty secret fail-closed, strict config, all keys applied | fixed |
+| A5 | WS constant-time, fragment cap, max conn, masking, segments | fixed |
+| A6 | Egress https-only, no redirect, CIDR/IPv6/encoded-IP deny | fixed |
+| A7 | Fence 409 verify Internal/driver/subnet | fixed |
+| A8 | Secrets empty-key/plain-refuse/AAD name+version/typed errors | fixed |
+| B1 | Ownership claim/epoch/guarded persist/renew/self-fence | fixed |
+| B2/B3 | Store fsync, atomic CAS-create, corrupt typed | fixed |
+| B4/B5 | Guarded write expiry+node, acked-watermark reads | fixed |
+| B6 | SQL atomic base, CRC log, locks, tx abort, batch errors | fixed |
+| B7 | Queue lock, pull validation, unknown ack, safe term decode | fixed (no delivery token; unknown-ack + validation instead) |
+| B9/B10 | Waker fleet hints, fire-then-delete, negative ms reject | fixed |
+| B16 | SQLite ambiguous timeout never re-executed, busy_timeout | fixed |
+| B17/B18 | KV tombstone LWW, kv_fast generation race | fixed |
+| B19 | Deploy CAS gen, sha verify, rollback keeps sha | fixed |
+| B20 | Backup excludes secret, atomic, restore empty only | fixed |
+| B21 | S3 missing ETag ambiguous, 409 conflict, key encoding | fixed |
+| B22 | Gate epoch join, DOWN notify, proof timeout | fixed |
+| C1-C7 | Compose/CI/run-ubuntu/publish/parity/Dockerfile/SeaweedFS | fixed |
+| D1/D3 | CLI fallback only pre-send refused; bench honesty | fixed |
+| M | HTTP/JSON/assets/store modes/nft/metrics/LICENSE/systemd/escript | fixed |
+
+Honest unfixed / limits:
+- S3 backends must return ETag on conditional PUT; a backend
+  that omits it (some SeaweedFS versions) now fails diagnose
+  as ambiguous instead of HEAD-adopting. Verify on your bucket.
+- Secrets written before 1.2.1 use legacy AAD and decrypt once
+  for migration; rotate them to get name+version binding.
+- Queue ack has no per-delivery token (unknown ack is an error).
+- No TLS termination, no per-user RBAC (two shared credentials).
+- Multi-host partition soak unproven; trademark clearance not done.

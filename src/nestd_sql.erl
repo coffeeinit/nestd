@@ -22,9 +22,10 @@
 -define(COMPACT_FRAMES, 2000).
 
 key(Db) -> "sql/" ++ Db ++ "/tables".
+base_key(Db) -> "sql/" ++ Db ++ "/base".
 idx_key(Db) -> "sql/" ++ Db ++ "/indexes".
 log_path(Db) -> filename:join([nestd_store:dir(), "sql", Db, "log.bin"]).
-base_path(Db) -> filename:join([nestd_store:dir(), "sql", Db, "tables"]).
+base_path(Db) -> filename:join([nestd_store:dir(), "sql", Db, "base"]).
 
 %% ---- cache state: {Db, TablesRev, Idx, LogSize, BaseSize, Frames}
 %% TablesRev: #{Table => {Count, RevRows}} (newest first).
@@ -43,56 +44,128 @@ fsize(Path) ->
         _ -> 0
     end.
 
+%% Cache: {Db,TablesRev,Idx,LogSize,BaseSize,Frames,Gen,Wm,NextSeq}
+%% Gen = base generation, Wm = log watermark included in base
+%% (frames with Seq =< Wm are skipped on replay), NextSeq = next
+%% log sequence. Base is ONE atomic store value
+%% {nestd_sql_base,Gen,Wm,Chron,Idx}: crash between base write
+%% and log truncate replays nothing twice.
 load_state(Db) ->
+    {Tables, Idx, Frames, _Gen, _Wm, _Next} = load_state_full(Db),
+    {Tables, Idx, Frames}.
+load_state_full(Db) ->
     cache_table(),
     LogSize = fsize(log_path(Db)), BaseSize = fsize(base_path(Db)),
     case ets:lookup(?CACHE, Db) of
-        [{Db, Tables, Idx, LogSize, BaseSize, Frames}] ->
-            {Tables, Idx, Frames};
+        [{Db, Tables, Idx, LogSize, BaseSize, Frames, Gen, Wm, Next}] ->
+            {Tables, Idx, Frames, Gen, Wm, Next};
         _ -> reload_state(Db, LogSize, BaseSize)
     end.
 
 reload_state(Db, LogSize, BaseSize) ->
-    Chron = case nestd_store:get(key(Db)) of
-                {ok, _V, M} -> M; not_found -> #{} end,
-    Idx0 = case nestd_store:get(idx_key(Db)) of
-               {ok, _V2, M2} -> M2; not_found -> #{} end,
+    {Gen, Wm, Chron, Idx0} =
+        case nestd_store:get(base_key(Db)) of
+            {ok, _V, {nestd_sql_base, G, W, C, I}} -> {G, W, C, I};
+            {ok, _V, _Other} -> error({corrupt_sql_base, Db});
+            not_found ->
+                C = case nestd_store:get(key(Db)) of
+                        {ok, _V, M} -> M;
+                        not_found -> #{};
+                        {error, _} = E -> error(E)
+                    end,
+                I = case nestd_store:get(idx_key(Db)) of
+                        {ok, _V2, M2} -> M2;
+                        not_found -> #{};
+                        {error, _} = E2 -> error(E2)
+                    end,
+                {0, 0, C, I};
+            {error, _} = E -> error(E)
+        end,
     Tables0 = maps:map(fun(_T, Rows) ->
                            {length(Rows), lists:reverse(Rows)} end, Chron),
-    {Tables, Frames} = replay_log(Db, Tables0),
+    {Tables, Frames, NextSeq} = replay_log(Db, Tables0, Wm),
     Idx = rebuild_indexes_rev(Tables, Idx0),
     cache_table(),
-    ets:insert(?CACHE, {Db, Tables, Idx, LogSize, BaseSize, Frames}),
-    {Tables, Idx, Frames}.
+    ets:insert(?CACHE, {Db, Tables, Idx, LogSize, BaseSize, Frames,
+                        Gen, Wm, NextSeq}),
+    {Tables, Idx, Frames, Gen, Wm, NextSeq}.
 
-replay_log(Db, Tables0) ->
+replay_log(Db, Tables0, Wm) ->
     case file:read_file(log_path(Db)) of
-        {ok, Bin} -> replay_frames(Bin, Tables0, 0);
-        _ -> {Tables0, 0}
+        {ok, Bin} ->
+            {Tables, Frames, Next, Good} =
+                replay_frames(Bin, Tables0, 0, Wm, Wm + 1, 0),
+            case Good < byte_size(Bin) of
+                true -> truncate_log(Db, Good);
+                false -> ok
+            end,
+            {Tables, Frames, Next};
+        _ -> {Tables0, 0, Wm + 1}
     end.
-replay_frames(<<Len:32, Frame:Len/binary, Rest/binary>>, Tables, N) ->
-    Tables2 = case (catch binary_to_term(Frame)) of
-                  {insert, Table, Row} ->
-                      case maps:get(Table, Tables, none) of
-                          none -> Tables;
-                          {Count, Rev} ->
-                              Tables#{Table := {Count + 1, [Row | Rev]}}
-                      end;
-                  _ -> Tables
-              end,
-    replay_frames(Rest, Tables2, N + 1);
-replay_frames(_, Tables, N) -> {Tables, N}.
+truncate_log(Db, Good) ->
+    case file:open(log_path(Db), [read, write, raw, binary]) of
+        {ok, Fd} ->
+            {ok, Good} = file:position(Fd, Good),
+            ok = file:truncate(Fd), ok = file:sync(Fd),
+            file:close(Fd), ok;
+        _ -> ok
+    end.
+%% New frames: <<Len:32,Crc:32,Term>> Term={insert,Seq,Table,Row}.
+%% Legacy <<Len:32,Term>> {insert,Table,Row} still replayed.
+%% Torn/corrupt tail stops replay and is truncated by caller.
+replay_frames(Bin, Tables, N, Wm, Next, Off) ->
+    case Bin of
+        <<Len:32, Crc:32, Rest/binary>> when byte_size(Rest) >= Len ->
+            <<Frame:Len/binary, Tail/binary>> = Rest,
+            case erlang:crc32(Frame) =:= Crc of
+                true ->
+                    case (catch binary_to_term(Frame, [safe])) of
+                        {insert, Seq, Table, Row} when is_integer(Seq) ->
+                            Tables2 = case Seq > Wm of
+                                          true -> apply_insert(Tables, Table, Row);
+                                          false -> Tables
+                                      end,
+                            replay_frames(Tail, Tables2, N + 1, Wm,
+                                          max(Next, Seq + 1),
+                                          Off + 8 + Len);
+                        _ -> {Tables, N, Next, Off}
+                    end;
+                false -> replay_legacy(Bin, Tables, N, Wm, Next, Off)
+            end;
+        _ -> replay_legacy(Bin, Tables, N, Wm, Next, Off)
+    end.
+replay_legacy(<<Len:32, Rest/binary>>, Tables, N, Wm, Next, Off)
+  when byte_size(Rest) >= Len, Len > 0, Len < 67108864 ->
+    <<Frame:Len/binary, Tail/binary>> = Rest,
+    case (catch binary_to_term(Frame, [safe])) of
+        {insert, Table, Row} ->
+            replay_frames(Tail, apply_insert(Tables, Table, Row),
+                          N + 1, Wm, Next, Off + 4 + Len);
+        _ -> {Tables, N, Next, Off}
+    end;
+replay_legacy(_Bin, Tables, N, _Wm, Next, Off) -> {Tables, N, Next, Off}.
+apply_insert(Tables, Table, Row) ->
+    case maps:get(Table, Tables, none) of
+        none -> Tables;
+        {Count, Rev} -> Tables#{Table := {Count + 1, [Row | Rev]}}
+    end.
 
-%% Persist base snapshot (chronological, legacy format), truncate
-%% log, refresh cache. Rare-op path.
+%% Persist base snapshot atomically (one store value, generation
+%% + watermark), then truncate log. Caller holds the Db lock
+%% (or is in single-process tx commit under lock).
 save_base(Db, TablesRev, Idx) ->
-    Chron = maps:map(fun(_T, {_C, Rev}) -> lists:reverse(Rev) end, TablesRev),
-    nestd_store:put(key(Db), Chron),
-    nestd_store:put(idx_key(Db), Idx),
+    {_T, _I, _F, Gen, _Wm, Next} = load_state_full(Db),
+    Chron = maps:map(fun(_T2, {_C, Rev}) -> lists:reverse(Rev) end,
+                     TablesRev),
+    Wm = Next - 1,
+    {ok, _} = nestd_store:put(base_key(Db),
+                              {nestd_sql_base, Gen + 1, Wm, Chron, Idx}),
     Log = log_path(Db), ok = filelib:ensure_dir(Log),
-    ok = file:write_file(Log, <<>>),
+    {ok, Fd} = file:open(Log, [write, raw, binary]),
+    ok = file:sync(Fd), ok = file:close(Fd),
     cache_table(),
-    ets:insert(?CACHE, {Db, TablesRev, Idx, 0, fsize(base_path(Db)), 0}),
+    ets:insert(?CACHE, {Db, TablesRev, Idx, 0, fsize(base_path(Db)), 0,
+                        Gen + 1, Wm, Next}),
     ok.
 
 %% Chronological view for tx staging / rare ops.
@@ -186,13 +259,13 @@ insert(Db, Table, Row) when is_map(Row) ->
 
 insert_fast(Db, Table, Row) ->
     with_db_lock(Db, fun() ->
-        {Tables, Idx, Frames} = load_state(Db),
+        {Tables, Idx, Frames, Gen, Wm, Next} = load_state_full(Db),
         case maps:get(Table, Tables, none) of
             none -> {error, unknown_table};
             {Count, Rev} ->
                 case unique_violation_idx(Idx, Table, Row, Rev) of
                     none ->
-                        ok = append_log(Db, Table, Row),
+                        ok = append_log(Db, Table, Row, Next),
                         Tables2 = Tables#{Table := {Count + 1, [Row | Rev]}},
                         Idx2 = index_add(Idx, Table, Row),
                         Frames2 = Frames + 1,
@@ -201,7 +274,8 @@ insert_fast(Db, Table, Row) ->
                             false ->
                                 ets:insert(?CACHE,
                                     {Db, Tables2, Idx2, fsize(log_path(Db)),
-                                     fsize(base_path(Db)), Frames2})
+                                     fsize(base_path(Db)), Frames2,
+                                     Gen, Wm, Next + 1})
                         end,
                         {ok, Count + 1};
                     Field -> {error, {unique_violation, Field,
@@ -214,13 +288,13 @@ insert_batch(Db, Table, Rows) when is_list(Rows) ->
     case get({nestd_sql_tx, Db}) of
         undefined ->
             with_db_lock(Db, fun() ->
-                {Tables, Idx, Frames} = load_state(Db),
+                {Tables, Idx, Frames, Gen, Wm, Next} = load_state_full(Db),
                 case maps:get(Table, Tables, none) of
                     none -> {error, unknown_table};
                     {Count, Rev} ->
                         case batch_unique_ok(Idx, Table, Rows, Rev) of
                             ok ->
-                                ok = append_log_batch(Db, Table, Rows),
+                                ok = append_log_batch(Db, Table, Rows, Next),
                                 Rev2 = lists:foldl(fun(R, A) -> [R | A] end, Rev, Rows),
                                 Idx2 = lists:foldl(fun(R, A) -> index_add(A, Table, R) end, Idx, Rows),
                                 Tables2 = Tables#{Table := {Count + length(Rows), Rev2}},
@@ -228,13 +302,21 @@ insert_batch(Db, Table, Rows) when is_list(Rows) ->
                                 case Frames2 >= ?COMPACT_FRAMES of
                                     true -> save_base(Db, Tables2, Idx2);
                                     false -> ets:insert(?CACHE, {Db, Tables2, Idx2,
-                                                 fsize(log_path(Db)), fsize(base_path(Db)), Frames2})
+                                                 fsize(log_path(Db)), fsize(base_path(Db)), Frames2,
+                                                 Gen, Wm, Next + length(Rows)})
                                 end,
                                 {ok, Count + length(Rows)};
                             Field -> {error, {unique_violation, Field}}
                         end
                 end end);
-        _ -> lists:foldl(fun(R, _) -> insert(Db, Table, R) end, ok, Rows)
+        _ ->
+            case lists:foldl(
+                   fun(_R, {error, _} = E) -> E;
+                      (R, _Acc) -> insert(Db, Table, R)
+                   end, {ok, 0}, Rows) of
+                {error, _} = E -> E;
+                {ok, N} -> {ok, N}
+            end
     end.
 batch_unique_ok(Idx, Table, Rows, Rev) ->
     Unique = [F || {{T, F}, E} <- maps:to_list(Idx), T =:= Table,
@@ -246,19 +328,23 @@ batch_unique_ok(Idx, Table, Rows, Rev) ->
                       lists:any(fun(V) -> lists:member(V, Existing) end, Vals)
                 end],
     case Bad of [] -> ok; [F | _] -> F end.
-append_log_batch(Db, Table, Rows) ->
+frame(Term) ->
+    F = term_to_binary(Term),
+    <<(byte_size(F)):32, (erlang:crc32(F)):32, F/binary>>.
+append_log_batch(Db, Table, Rows, NextSeq) ->
     Log = log_path(Db), ok = filelib:ensure_dir(Log),
+    Seqs = lists:seq(NextSeq, NextSeq + length(Rows) - 1),
     Frames = iolist_to_binary(
-        [begin F = term_to_binary({insert, Table, R}),
-               <<(byte_size(F)):32, F/binary>> end || R <- Rows]),
-    {ok, Fd} = file:open(Log, [append, raw, binary]),
-    ok = file:write(Fd, Frames), ok = file:close(Fd).
-
-append_log(Db, Table, Row) ->
+               [frame({insert, Seq, Table, R})
+                || {Seq, R} <- lists:zip(Seqs, Rows)]),
+    append_sync(Log, Frames).
+append_log(Db, Table, Row, Seq) ->
     Log = log_path(Db), ok = filelib:ensure_dir(Log),
-    Frame = term_to_binary({insert, Table, Row}),
+    append_sync(Log, frame({insert, Seq, Table, Row})).
+append_sync(Log, Bin) ->
     {ok, Fd} = file:open(Log, [append, raw, binary]),
-    ok = file:write(Fd, <<(byte_size(Frame)):32, Frame/binary>>),
+    ok = file:write(Fd, Bin),
+    ok = file:sync(Fd),
     ok = file:close(Fd).
 
 select(Db, Table) -> select(Db, Table, #{}).
@@ -283,19 +369,43 @@ select(Db, Table, Where) ->
     end.
 
 delete(Db, Table, Where) ->
-    M = load_chron(Db),
-    case maps:get(Table, M, none) of
-        none -> {error, unknown_table};
-        Rows ->
-            Kept = [R || R <- Rows, not matches(R, Where)],
-            save_chron(Db, M#{Table := Kept}),
-            {ok, length(Rows) - length(Kept)}
+    case get({nestd_sql_tx, Db}) of
+        undefined ->
+            with_db_lock(Db, fun() ->
+                M = load_chron(Db),
+                case maps:get(Table, M, none) of
+                    none -> {error, unknown_table};
+                    Rows ->
+                        Kept = [R || R <- Rows, not matches(R, Where)],
+                        save_chron(Db, M#{Table := Kept}),
+                        {ok, length(Rows) - length(Kept)}
+                end end);
+        _ ->
+            M = load_chron(Db),
+            case maps:get(Table, M, none) of
+                none -> {error, unknown_table};
+                Rows ->
+                    Kept = [R || R <- Rows, not matches(R, Where)],
+                    save_chron(Db, M#{Table := Kept}),
+                    {ok, length(Rows) - length(Kept)}
+            end
     end.
-
 drop_table(Db, Table) ->
-    Idx = maps:filter(fun({T, _F}, _) -> T =/= Table end, load_idx(Db)),
-    save_idx(Db, Idx),
-    save_chron(Db, maps:remove(Table, load_chron(Db))).
+    case get({nestd_sql_tx, Db}) of
+        undefined ->
+            with_db_lock(Db, fun() ->
+                {Tables, Idx, _F} = load_state(Db),
+                Idx2 = maps:filter(fun({T, _F2}, _) -> T =/= Table end, Idx),
+                save_base(Db, maps:remove(Table, Tables),
+                          rebuild_indexes_rev(maps:remove(Table, Tables),
+                                              Idx2)),
+                ok end);
+        _ ->
+            Idx = maps:filter(fun({T, _F}, _) -> T =/= Table end,
+                              load_idx(Db)),
+            save_idx(Db, Idx),
+            save_chron(Db, maps:remove(Table, load_chron(Db)))
+    end.
 tables(Db) ->
     case get({nestd_sql_tx, Db}) of
         undefined -> {Tables, _I, _F} = load_state(Db), maps:keys(Tables);
@@ -306,17 +416,35 @@ tables(Db) ->
 %%                                 values => #{Value => [Row]}} }
 create_index(Db, Table, Field) -> create_index(Db, Table, Field, #{}).
 create_index(Db, Table, Field, Opts) ->
-    case maps:is_key(Table, load_chron(Db)) of
-        false -> {error, unknown_table};
-        true ->
-            Idx = load_idx(Db),
-            Idx2 = Idx#{{Table, Field} => #{opts => Opts, values => #{}}},
-            save_idx(Db, Idx2),
-            ok
+    case get({nestd_sql_tx, Db}) of
+        undefined ->
+            with_db_lock(Db, fun() ->
+                case maps:is_key(Table, load_chron(Db)) of
+                    false -> {error, unknown_table};
+                    true ->
+                        Idx = load_idx(Db),
+                        save_idx(Db, Idx#{{Table, Field} =>
+                                              #{opts => Opts, values => #{}}}),
+                        ok
+                end end);
+        _ ->
+            case maps:is_key(Table, load_chron(Db)) of
+                false -> {error, unknown_table};
+                true ->
+                    Idx = load_idx(Db),
+                    save_idx(Db, Idx#{{Table, Field} =>
+                                          #{opts => Opts, values => #{}}}),
+                    ok
+            end
     end.
-
 drop_index(Db, Table, Field) ->
-    save_idx(Db, maps:remove({Table, Field}, load_idx(Db))).
+    case get({nestd_sql_tx, Db}) of
+        undefined ->
+            with_db_lock(Db, fun() ->
+                save_idx(Db, maps:remove({Table, Field}, load_idx(Db)))
+            end);
+        _ -> save_idx(Db, maps:remove({Table, Field}, load_idx(Db)))
+    end.
 
 indexes(Db) -> lists:sort(maps:keys(load_idx(Db))).
 
@@ -372,10 +500,11 @@ unique_violation_idx(Idx, Table, Row, Rows) ->
 begin_tx(Db) ->
     case get({nestd_sql_tx, Db}) of
         undefined ->
-            {TablesRev, Idx, _F} = load_state(Db),
+            {TablesRev, Idx, _F, Gen, _Wm, Next} = load_state_full(Db),
             Chron = maps:map(fun(_T, {_C, Rev}) -> lists:reverse(Rev) end,
                              TablesRev),
             put({nestd_sql_tx, Db}, {Chron, Idx}),
+            put({nestd_sql_tx_base, Db}, {Gen, Next}),
             ok;
         _ -> {error, already_in_transaction}
     end.
@@ -384,12 +513,23 @@ commit_tx(Db) ->
     case erase({nestd_sql_tx, Db}) of
         undefined -> {error, no_transaction};
         {Chron, Idx} ->
-            TablesRev = maps:map(
-                fun(_T, Rows) -> {length(Rows), lists:reverse(Rows)} end, Chron),
-            save_base(Db, TablesRev, rebuild_indexes(Chron, Idx))
+            Base = erase({nestd_sql_tx_base, Db}),
+            with_db_lock(Db, fun() ->
+                {_T, _I, _F, Gen, _Wm, Next} = load_state_full(Db),
+                case Base of
+                    {Gen, Next} ->
+                        TablesRev = maps:map(
+                            fun(_T2, Rows) ->
+                                {length(Rows), lists:reverse(Rows)}
+                            end, Chron),
+                        save_base(Db, TablesRev,
+                                  rebuild_indexes(Chron, Idx));
+                    _ -> {error, {tx_conflict, Db}}
+                end end)
     end.
 
 rollback_tx(Db) ->
+    _ = erase({nestd_sql_tx_base, Db}),
     case erase({nestd_sql_tx, Db}) of
         undefined -> {error, no_transaction};
         _ -> ok
@@ -402,8 +542,13 @@ transaction(Db, Fun) ->
             try Fun() of
                 {rollback, Reason} ->
                     rollback_tx(Db), {error, {rollback, Reason}};
+                {error, _} = E ->
+                    rollback_tx(Db), E;
                 Result ->
-                    ok = commit_tx(Db), {ok, Result}
+                    case commit_tx(Db) of
+                        ok -> {ok, Result};
+                        {error, _} = E -> E
+                    end
             catch throw:{rollback_op, OpError} ->
                     rollback_tx(Db), OpError;
                   Class:Reason ->

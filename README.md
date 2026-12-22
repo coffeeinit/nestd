@@ -14,7 +14,7 @@ output gate releases replies only after durability proof.
 No JS engine in the daemon, zero external Erlang dependencies:
 pure OTP stdlib, builds with `erlc` (rebar3 optional).
 
-Version **1.2.1** · tests **205 + 87 parity (87/87)** ·
+Version **1.3.0 production-final** · tests **227 + 87 parity (87/87)** ·
 test-cmds **62/62** · fleet soak **3 nodes / 10,000 cells /
 2,000 WS / owner-kill takeover** (SOAK.md)
 
@@ -24,7 +24,7 @@ formats, packages. No copied code or product API surface.
 
 ## Nestd vs celld
 
-| | celld 0.6.3 (archived) | nestd 1.2.1 |
+| | celld 0.6.3 (archived) | nestd 1.3.0 |
 |---|---|---|
 | Language / runtime | Rust + V8 isolates | Erlang/OTP actors, no V8 in daemon |
 | Unit | Durable Object (named, SQLite, alarm, WS hibernation) | cell (named `gen_statem`, SQLite/file state, alarm, hibernation ~792 B) |
@@ -42,7 +42,7 @@ Parity checklist: 87/87 in locked scope (PARITY.md, COMPARISON.md).
 Benchmarks are local/similar-workload, not same-host side-by-side;
 see BENCHMARK.md for honest labels.
 
-## Security defaults (1.2.1 deep-audit pass)
+## Security defaults (1.3.0 production-final)
 
 - Operator API **and** data API (cell/queue/pubsub/RPC/SQL/KV/
   fleet/deploy/metrics/WS) require auth by default. Health/assets open.
@@ -120,7 +120,7 @@ idle cell hibernates → alarm/queue/cron/WS wakes it.
 
 ## Benchmarks (local, honest labels in BENCHMARK.md)
 
-| Metric | nestd 1.2.1 (2026-12-22, this host) | celld published |
+| Metric | nestd 1.3.0 (2026-12-22, this host) | celld published |
 |---|---:|---:|
 | Warm cell p50 / p99 | 0.874 / 19.9 ms (fsync persist) | 1.1 / 7 ms |
 | Resident 1,000 cells | 36.2 MB proc mem | ~1,000 / 8 GB node (sizing) |
@@ -329,17 +329,17 @@ verify-docker).
 ## GitHub repo + release
 
 ```sh
-unzip nestd-1.2.1.zip && cd nestd
+unzip nestd-1.3.0.zip && cd nestd
 bash scripts/publish.sh --dry-run   # check plan first
 bash scripts/publish.sh             # repo create+push+tag
-gh run watch && gh release view v1.2.1
+gh run watch && gh release view v1.3.0
 ```
 
 Tag push runs `.github/workflows/release.yml`: ubuntu-latest,
 OTP 25, `make test`, `make parity`, escript build,
-`nestd-v1.2.1.zip` + `.sha256`, GitHub Release created with
+`nestd-v1.3.0.zip` + `.sha256`, GitHub Release created with
 `GITHUB_TOKEN` (`contents: write`). Tag must match `vsn` in
-`src/nestd.app.src`. Manual check: `gh release view v1.2.1`.
+`src/nestd.app.src`. Manual check: `gh release view v1.3.0`.
 
 ## Final release
 
@@ -379,3 +379,22 @@ Before/after numbers: CHANGELOG.md, BENCHMARK.md, BENCHMARK-CMDS.md.
   of 4 persistent ports (WAL parallel readers).
 - Auth default-on (above), HTTP/WS fuzz hardening (header/frame
   caps, malformed input never kills daemon), egress deny tests.
+
+## Production (1.3.0)
+
+One gate before deploy: `bash scripts/prod-check.sh`
+(test + parity + test-cmds + chaos + backup drill + upgrade
+compat + partition soak + compose prod config + bench).
+
+- RBAC: data < operator < admin tokens
+  (`NESTD_DATA_TOKEN`/`NESTD_OPERATOR_TOKEN`/`NESTD_ADMIN_TOKEN`),
+  legacy operator-secret HMAC = admin. 401 unauth, 403 wrong role.
+- TLS termination: `NESTD_TLS_PORT` + cert + key (all or none,
+  fail-closed), full API over TLS 1.2/1.3.
+- Queue ack/nack require per-delivery token from pull.
+- Compose prod: `docker compose --profile prod up --build`
+  (secrets required, 127.0.0.1 only, read-only, cap-drop ALL,
+  limits, healthcheck, restart unless-stopped).
+- systemd: `sudo bash scripts/install-systemd.sh`, edit
+  `/etc/nestd/nestd.env`, `systemctl enable --now nestd`.
+- Bucket qualify first: `bash scripts/verify-bucket.sh`.

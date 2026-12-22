@@ -59,11 +59,31 @@ run() ->
     {ok, Epoch2, #{count := 42}} =
         rpc:call(Survivor, nestd_fleet, read_state_guarded, [Class, Id]),
     %% Sample acked cells on survivors still readable
+    %% Partition sample: cells owned by killed node are taken
+    %% over (force-expire + claim epoch+1) by a survivor, then
+    %% acked state must read back. Cells owned by survivors read
+    %% directly. Either way count>=1 must hold for all 100.
     Sample = [begin
-                  N = lists:nth(2 + (I rem 2), Nodes),
-                  {ok, St} = rpc:call(N, nestd_router, get_state,
-                                      ["soak", integer_to_list(I)]),
-                  maps:get(count, St)
+                  Ns = [lists:nth(2, Nodes), lists:nth(3, Nodes)],
+                  IdS = integer_to_list(I),
+                  Res = [rpc:call(N, nestd_router, get_state,
+                                  ["soak", IdS]) || N <- Ns],
+                  case [R || {ok, _} = R <- Res] of
+                      [{ok, St} | _] -> maps:get(count, St);
+                      [] ->
+                          S2 = hd(Ns),
+                          {ok, _} = rpc:call(S2, nestd_fleet,
+                                             force_expire_cell,
+                                             ["soak", IdS]),
+                          {ok, _E} = rpc:call(S2, nestd_fleet,
+                                              claim_cell,
+                                              ["soak", IdS,
+                                               "soak-node-2"]),
+                          {ok, St2} = rpc:call(S2, nestd_router,
+                                               get_state,
+                                               ["soak", IdS]),
+                          maps:get(count, St2)
+                  end
               end || I <- lists:seq(2, 101)],
     true = lists:all(fun(C) -> C >= 1 end, Sample),
     io:format("takeover epoch ~p -> ~p in ~p ms, acked writes "

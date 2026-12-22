@@ -1,6 +1,13 @@
 %% WebSocket server RFC6455 over gen_tcp. Park/hibernate: socket
 %% held by connection process, cell process shed after connect;
 %% incoming text frame wakes cell via router, reply is state JSON.
+%% v1.2.1 chaos hardening: strict handshake (GET, Upgrade /
+%% Connection tokens, version, 16-byte base64 key), strict
+%% frame protocol in decode_frame2/1 (RSV, opcode, control
+%% fin/size, minimal length encoding, close payload), total
+%% handshake + partial-frame deadlines (trickle bounded),
+%% fragmentation state violations close 1002 instead of being
+%% silently ignored/overwritten.
 -module(nestd_ws).
 -behaviour(gen_server).
 -export([start_link/0, port/0, accept_key/1, encode_frame/2,
@@ -10,9 +17,14 @@
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 port() ->
+    %% Invalid env falls back instead of crashing callers; boot
+    %% validation (nestd_app) rejects it for the daemon itself.
     case os:getenv("NESTD_WS_PORT") of
         false -> application:get_env(nestd, ws_port, 8788);
-        V -> list_to_integer(V)
+        V -> case (catch list_to_integer(string:trim(V))) of
+                 I when is_integer(I), I >= 1, I =< 65535 -> I;
+                 _ -> application:get_env(nestd, ws_port, 8788)
+             end
     end.
 
 init([]) ->
@@ -72,41 +84,66 @@ conn(Sock) ->
                             "Upgrade: websocket\r\nConnection: Upgrade\r\n",
                             "Sec-WebSocket-Accept: ", accept_key(Key), "\r\n\r\n"],
                     %% Park: activate then shed cell; socket stays held.
-                    case nestd_router:get_state(Class, Id) of
+                    case (catch nestd_router:get_state(Class, Id)) of
                         {ok, _} ->
                             gen_tcp:send(Sock, Resp),
-                            nestd_router:shed(Class, Id),
+                            catch nestd_router:shed(Class, Id),
                             loop(Sock, Class, Id, Rest, none);
-                        {error, _} -> gen_tcp:close(Sock)
+                        _ -> gen_tcp:close(Sock)
                     end;
                 error -> gen_tcp:close(Sock)
             end;
         _ -> gen_tcp:close(Sock)
     end.
 
-recv_head(_Sock, Acc) when byte_size(Acc) > 65536 -> {error, header_too_large};
 recv_head(Sock, Acc) ->
+    Deadline = erlang:monotonic_time(millisecond) +
+               application:get_env(nestd, ws_handshake_deadline_ms, 10000),
+    recv_head(Sock, Acc, Deadline).
+recv_head(_Sock, Acc, _Deadline) when byte_size(Acc) > 65536 ->
+    {error, header_too_large};
+recv_head(Sock, Acc, Deadline) ->
     case binary:split(Acc, <<"\r\n\r\n">>) of
-        [Head, Rest] -> {ok, Head, Rest};
-        _ -> case gen_tcp:recv(Sock, 0, 5000) of
-                 {ok, D} -> recv_head(Sock, <<Acc/binary, D/binary>>);
-                 E -> E
-             end
+        [Head, Rest] when byte_size(Head) =< 65536 -> {ok, Head, Rest};
+        [_Head, _Rest] -> {error, header_too_large};
+        _ ->
+            Remaining = Deadline - erlang:monotonic_time(millisecond),
+            case Remaining =< 0 of
+                true -> {error, timeout};
+                false ->
+                    case gen_tcp:recv(Sock, 0, min(Remaining, 5000)) of
+                        {ok, D} ->
+                            recv_head(Sock, <<Acc/binary, D/binary>>,
+                                      Deadline);
+                        E -> E
+                    end
+            end
     end.
 
 handshake(Head) ->
     Lines = binary:split(Head, <<"\r\n">>, [global]),
     [Req | Headers] = Lines,
-    Path = case binary:split(Req, <<" ">>, [global]) of
-               [_, P, _] -> P; _ -> <<>> end,
+    {Method, Path, Version} =
+        case binary:split(Req, <<" ">>, [global]) of
+            [M, P, V] -> {M, P, V};
+            _ -> {<<>>, <<>>, <<>>}
+        end,
     Key = header(<<"sec-websocket-key">>, Headers),
+    HeadersOk =
+        Method =:= <<"GET">> andalso Version =:= <<"HTTP/1.1">> andalso
+        lists:all(fun(H) -> binary:match(H, <<":">>) =/= nomatch end,
+                  Headers) andalso
+        header_token(<<"upgrade">>, Headers, <<"websocket">>) andalso
+        header_token(<<"connection">>, Headers, <<"upgrade">>) andalso
+        version_ok(Headers) andalso key_ok(Key, Headers),
     [PathOnly | _] = binary:split(Path, <<"?">>),
     Segs = [S || S <- binary:split(PathOnly, <<"/">>, [global]), S =/= <<>>],
     SegsOk = case Segs of
                  [<<"ws">>, C, I] -> valid_segment(C) andalso valid_segment(I);
                  _ -> false
              end,
-    case {Segs, Key, SegsOk andalso ws_authorized(Path, Headers) andalso
+    case {Segs, Key, HeadersOk andalso SegsOk andalso
+                      ws_authorized(Path, Headers) andalso
                       origin_ok(Headers)} of
         {[<<"ws">>, Class, Id], K, true} when K =/= none ->
             {ok, binary_to_list(Class), binary_to_list(Id), K};
@@ -116,6 +153,32 @@ valid_segment(S) ->
     S =/= <<>> andalso S =/= <<".">> andalso S =/= <<"..">> andalso
     binary:match(S, [<<"%">>, <<"\\">>, <<"/">>]) =:= nomatch andalso
     lists:all(fun(C) -> C > 32 andalso C < 127 end, binary_to_list(S)).
+header_token(Name, Headers, Token) ->
+    case header(Name, Headers) of
+        none -> false;
+        V -> Tokens = [string:lowercase(string:trim(T))
+                       || T <- binary:split(V, <<",">>, [global])],
+             lists:member(Token, Tokens)
+    end.
+%% Version header is required by RFC6455; absent is tolerated
+%% for existing non-browser clients, wrong is not.
+version_ok(Headers) ->
+    case header(<<"sec-websocket-version">>, Headers) of
+        none -> true;
+        <<"13">> -> true;
+        _ -> false
+    end.
+key_ok(none, _Headers) -> false;
+key_ok(Key, Headers) ->
+    Matches = [1 || H <- Headers,
+                    [K, _V] <- [binary:split(H, <<":">>)],
+                    string:lowercase(string:trim(K)) =:=
+                        <<"sec-websocket-key">>],
+    length(Matches) =:= 1 andalso
+        case (catch base64:decode(Key)) of
+            B when is_binary(B) -> byte_size(B) =:= 16;
+            _ -> false
+        end.
 %% Origin check (bug 5): browser Origin must match Host or
 %% NESTD_WS_ORIGINS allowlist (comma list). No Origin = non-browser.
 origin_ok(Headers) ->
@@ -139,20 +202,23 @@ ws_authorized(Path, Headers) ->
     case nestd_auth:data_auth_required() of
         false -> true;
         true ->
-            Cred = nestd_auth:data_credential(),
-            Token = case binary:split(Path, <<"?token=">>) of
+            %% Any RBAC role token (data/operator/admin, or the
+            %% operator secret in no-data-token fallback mode).
+            Token = case binary:split(Path, <<"token=">>) of
                         [_, T] -> hd(binary:split(T, <<"&">>));
                         _ -> none
                     end,
             BearerOk = case header(<<"authorization">>, Headers) of
                            <<"Bearer ", BT/binary>> ->
-                               nestd_auth:token_equals(
-                                 string:trim(BT), Cred);
+                               case nestd_auth:role_of_token(BT) of
+                                   {ok, _Role} -> true;
+                                   _ -> false
+                               end;
                            _ -> false
                        end,
             BearerOk orelse
                 (Token =/= none andalso
-                 nestd_auth:token_equals(Token, Cred))
+                 element(1, nestd_auth:role_of_token(Token)) =:= ok)
     end.
 
 header(Name, Headers) ->
@@ -162,37 +228,93 @@ header(Name, Headers) ->
     case Matches of [V | _] -> string:trim(V); [] -> none end.
 
 %% Frag = none | {Op, AccBin} for fragmented text/binary.
+%% PartialSince bounds a trickled partial frame; an idle parked
+%% connection (empty buffer) keeps the 60s park recv.
 loop(Sock, Class, Id, Buf, Frag) ->
+    Since = case Buf of
+                <<>> -> none;
+                _ -> erlang:monotonic_time(millisecond)
+            end,
+    loop(Sock, Class, Id, Buf, Frag, Since).
+loop(Sock, Class, Id, Buf, Frag, Since) ->
     case decode_frame2(Buf) of
         {ok, #{masked := false}, _Rest} ->
             %% RFC6455: client frames MUST be masked.
-            gen_tcp:send(Sock, close_frame(<<1002:16>>)),
-            gen_tcp:close(Sock);
+            close_with(Sock, 1002);
         {ok, #{fin := Fin, op := Op, payload := Payload}, Rest} ->
             case Op of
-                1 -> handle_data(Sock, Class, Id, Rest, 1, Payload, Fin, Frag);
-                2 -> handle_data(Sock, Class, Id, Rest, 2, Payload, Fin, Frag);
+                1 -> data_frame(Sock, Class, Id, Rest, 1, Payload,
+                                Fin, Frag);
+                2 -> data_frame(Sock, Class, Id, Rest, 2, Payload,
+                                Fin, Frag);
                 0 -> case Frag of
                          {OrigOp, Acc} ->
                              handle_data(Sock, Class, Id, Rest, OrigOp,
                                          <<Acc/binary, Payload/binary>>,
                                          Fin, Frag);
-                         none -> loop(Sock, Class, Id, Rest, Frag)
+                         none -> close_with(Sock, 1002)
                      end;
                 9 -> gen_tcp:send(Sock, pong_frame(Payload)),
                      loop(Sock, Class, Id, Rest, Frag);
                 10 -> loop(Sock, Class, Id, Rest, Frag);
-                8 -> gen_tcp:send(Sock, close_frame(Payload)),
-                     gen_tcp:close(Sock);
-                _ -> loop(Sock, Class, Id, Rest, Frag)
+                8 -> case close_code_ok(Payload) of
+                         true ->
+                             gen_tcp:send(Sock, close_frame(Payload)),
+                             gen_tcp:close(Sock);
+                         false -> close_with(Sock, 1002)
+                     end
             end;
         incomplete ->
-            case gen_tcp:recv(Sock, 0, 60000) of
-                {ok, D} -> loop(Sock, Class, Id, <<Buf/binary, D/binary>>, Frag);
-                _ -> gen_tcp:close(Sock)
+            Timeout = case {Buf, Since} of
+                          {<<>>, _} -> 60000;
+                          {_, none} -> 60000;
+                          _ ->
+                              Deadline = Since + application:get_env(
+                                                   nestd,
+                                                   ws_frame_deadline_ms,
+                                                   30000),
+                              Deadline -
+                                  erlang:monotonic_time(millisecond)
+                      end,
+            case Timeout =< 0 of
+                true -> gen_tcp:close(Sock);
+                false ->
+                    case gen_tcp:recv(Sock, 0, min(Timeout, 60000)) of
+                        {ok, D} ->
+                            Since2 = case Since of
+                                         none ->
+                                             erlang:monotonic_time(
+                                               millisecond);
+                                         _ -> Since
+                                     end,
+                            loop(Sock, Class, Id,
+                                 <<Buf/binary, D/binary>>, Frag, Since2);
+                        _ -> gen_tcp:close(Sock)
+                    end
             end;
+        {error, frame_too_large} -> close_with(Sock, 1009);
+        {error, {protocol, _}} -> close_with(Sock, 1002);
         {error, _} -> gen_tcp:close(Sock)
     end.
+
+%% A new data frame may not start while a fragmented message
+%% is open (control frames may interleave, handled above).
+data_frame(Sock, _Class, _Id, _Rest, _Op, _Payload, _Fin, Frag)
+  when Frag =/= none ->
+    close_with(Sock, 1002);
+data_frame(Sock, Class, Id, Rest, Op, Payload, Fin, Frag) ->
+    handle_data(Sock, Class, Id, Rest, Op, Payload, Fin, Frag).
+
+close_with(Sock, Code) ->
+    gen_tcp:send(Sock, close_frame(<<Code:16>>)),
+    gen_tcp:close(Sock).
+
+close_code_ok(<<>>) -> true;
+close_code_ok(<<Code:16, _/binary>>) ->
+    (Code >= 1000 andalso Code =< 1014 andalso
+     Code =/= 1005 andalso Code =/= 1006) orelse
+    (Code >= 3000 andalso Code =< 4999);
+close_code_ok(_) -> false.
 
 handle_data(Sock, _Class, _Id, _Rest, _Op, Payload, _Fin, _Frag)
   when byte_size(Payload) > 1048576 ->
@@ -202,11 +324,9 @@ handle_data(Sock, _Class, _Id, _Rest, _Op, Payload, _Fin, _Frag)
 handle_data(Sock, Class, Id, Rest, Op, Payload, false, _Frag) ->
     loop(Sock, Class, Id, Rest, {Op, Payload});
 handle_data(Sock, Class, Id, Rest, Op, Payload, true, _Frag) ->
-    case nestd_router:send(Class, Id, Payload) of
+    case (catch nestd_router:send(Class, Id, Payload)) of
         {ok, State} -> handle_data_reply(Sock, Class, Id, Rest, Op, State);
-        {error, _} ->
-            gen_tcp:send(Sock, close_frame(<<1011:16>>)),
-            gen_tcp:close(Sock)
+        _ -> close_with(Sock, 1011)
     end.
 handle_data_reply(Sock, Class, Id, Rest, Op, State) ->
     %% v1.1.0 fast path: reply carries count + last 50 messages
@@ -257,14 +377,35 @@ decode_frame(<<FinOp, MaskLen, Rest/binary>>) ->
     end;
 decode_frame(_) -> incomplete.
 
-%% decode_frame2: like decode_frame/1 plus fin bit, for
-%% fragmented messages. {ok, #{fin,op,payload}, Rest} | incomplete
+%% decode_frame2: like decode_frame/1 plus fin/masked bits and
+%% strict RFC6455 protocol validation for client frames.
+%% {ok, #{fin,op,masked,payload}, Rest} | incomplete
+%% | {error, frame_too_large} | {error, {protocol, Reason}}
+%% decode_frame/1 stays lenient: it also parses server frames
+%% in clients/tests.
 decode_frame2(<<FinOp, MaskLen, _/binary>> = Bin) ->
     case decode_frame(Bin) of
         {ok, Op, Payload, Rest} ->
-            {ok, #{fin => (FinOp band 16#80) =/= 0, op => Op,
-                   masked => (MaskLen band 16#80) =/= 0,
-                   payload => Payload}, Rest};
+            Fin = (FinOp band 16#80) =/= 0,
+            Len0 = MaskLen band 16#7f,
+            Checks = [{rsv_set, (FinOp band 16#70) =:= 0},
+                      {bad_opcode, lists:member(Op, [0, 1, 2, 8, 9, 10])},
+                      {fragmented_control, Op < 8 orelse Fin},
+                      {control_too_large,
+                       Op < 8 orelse byte_size(Payload) =< 125},
+                      {nonminimal_length,
+                       (Len0 < 126) orelse
+                       (Len0 =:= 126 andalso byte_size(Payload) >= 126) orelse
+                       (Len0 =:= 127 andalso byte_size(Payload) > 65535)},
+                      {bad_close_payload,
+                       Op =/= 8 orelse byte_size(Payload) =/= 1}],
+            case [R || {R, false} <- Checks] of
+                [] ->
+                    {ok, #{fin => Fin, op => Op,
+                           masked => (MaskLen band 16#80) =/= 0,
+                           payload => Payload}, Rest};
+                [Reason | _] -> {error, {protocol, Reason}}
+            end;
         Other -> Other
     end;
 decode_frame2(_) -> incomplete.

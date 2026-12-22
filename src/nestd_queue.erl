@@ -1,4 +1,14 @@
 %% Durable queue: push/pull/ack/nack with retry + dead-letter.
+%% Every pull mints a random delivery token; ack/nack must
+%% present the matching token (ack/3, nack/3, ack_batch/2 with
+%% [{Id, Token}]). A token from an earlier delivery (stale,
+%% after nack/expiry-redelivery) or another item/queue
+%% (foreign) is rejected {error, invalid_delivery_token} and
+%% changes nothing. Legacy ack/2, nack/2 and id-only
+%% ack_batch/2 return {error, delivery_token_required}.
+%% Ack with the last token still wins after visibility expiry
+%% or restart recovery (item back in ready) until redelivery
+%% rotates the token; nack spends its token.
 %% Batch pull/push/ack and visibility timeout: an item pulled
 %% with a visibility deadline returns to the queue (or DLQ once
 %% attempts are exhausted) if not acked/nacked in time. Reaping
@@ -35,8 +45,8 @@
 -module(nestd_queue).
 -behaviour(gen_server).
 -export([start_link/0, push/2, push_batch/2, pull/1, pull/2,
-         pull_batch/2, pull_batch/3, ack/2, ack_batch/2, nack/2,
-         dlq/1, depth/1, sync/0]).
+         pull_batch/2, pull_batch/3, ack/2, ack/3, ack_batch/2,
+         nack/2, nack/3, dlq/1, depth/1, sync/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2]).
 
@@ -63,10 +73,14 @@ pull_batch(_Q, _N, VisibilityMs)
     {error, {invalid_visibility_ms, VisibilityMs}};
 pull_batch(Q, N, VisibilityMs) ->
     gen_server:call(?MODULE, {pull_batch, Q, N, VisibilityMs}).
-ack(Q, Id) -> gen_server:call(?MODULE, {ack, Q, Id}).
-%% ack_batch(Q, [Id]) -> ok: one log write for all.
-ack_batch(Q, Ids) -> gen_server:call(?MODULE, {ack_batch, Q, Ids}).
-nack(Q, Id) -> gen_server:call(?MODULE, {nack, Q, Id}).
+%% Legacy tokenless forms: typed error, never a silent ack.
+ack(_Q, _Id) -> {error, delivery_token_required}.
+ack(Q, Id, Token) -> gen_server:call(?MODULE, {ack, Q, Id, Token}).
+%% ack_batch(Q, [{Id, Token}]) -> ok: one log write for all,
+%% all-or-nothing token validation before any ack lands.
+ack_batch(Q, Items) -> gen_server:call(?MODULE, {ack_batch, Q, Items}).
+nack(_Q, _Id) -> {error, delivery_token_required}.
+nack(Q, Id, Token) -> gen_server:call(?MODULE, {nack, Q, Id, Token}).
 dlq(Q) -> gen_server:call(?MODULE, {dlq, Q}).
 depth(Q) -> gen_server:call(?MODULE, {depth, Q}).
 %% sync() -> ok: fsync the log (power-loss durability barrier
@@ -74,7 +88,7 @@ depth(Q) -> gen_server:call(?MODULE, {depth, Q}).
 sync() -> gen_server:call(?MODULE, sync).
 
 %% Queue state QS: #{ready => {Front, BackRev}, ready_n,
-%%   inflight => #{Id => {Body, Att, Deadline}}, dlq_rev,
+%%   inflight => #{Id => {Body, Att, Deadline, Token}}, dlq_rev,
 %%   dlq_n, next, min_dl}. Server state: #{queues, fd, dir, bytes}.
 init([]) ->
     Dir = nestd_store:dir(),
@@ -188,38 +202,88 @@ handle_call({push_batch, Q, Bodies}, _From, S0) ->
 handle_call({pull, Q, VisibilityMs}, _From, S0) ->
     case pull_n(Q, 1, VisibilityMs, S0) of
         {[], S} -> {reply, empty, S};
-        {[{Id, Body}], S} -> {reply, {ok, Id, Body}, S}
+        {[{Id, Body, Token}], S} -> {reply, {ok, Id, Body, Token}, S}
     end;
 handle_call({pull_batch, Q, N, VisibilityMs}, _From, S0) ->
     {Batch, S} = pull_n(Q, N, VisibilityMs, S0),
     {reply, {ok, Batch}, S};
-handle_call({ack, Q, Id}, _From, S0) ->
+handle_call({ack, Q, Id, Token}, _From, S0) ->
     {QS, S} = reaped(Q, S0),
-    case known_id(QS, Id) of
-        false -> {reply, {error, unknown}, S};
-        true -> {reply, ok, commit({ack, Q, Id}, S)}
+    case check_token(QS, Id, Token) of
+        ok -> {reply, ok, commit({ack, Q, Id}, S)};
+        {error, _} = E -> {reply, E, S}
     end;
-handle_call({ack_batch, Q, Ids}, _From, S0) ->
+handle_call({ack_batch, Q, Items}, _From, S0) ->
     {QS, S} = reaped(Q, S0),
-    Unknown = [Id || Id <- Ids, not known_id(QS, Id)],
-    case {Ids, Unknown} of
-        {[], _} -> {reply, ok, S};
-        {_, []} -> {reply, ok, commit({ack_batch, Q, Ids}, S)};
-        {_, _} -> {reply, {error, {unknown, Unknown}}, S}
+    case validate_batch(QS, Items) of
+        ok when Items =:= [] -> {reply, ok, S};
+        ok -> Ids = [Id || {Id, _Token} <- Items],
+              {reply, ok, commit({ack_batch, Q, Ids}, S)};
+        {error, _} = E -> {reply, E, S}
     end;
-handle_call({nack, Q, Id}, _From, S0) ->
+handle_call({nack, Q, Id, Token}, _From, S0) ->
     {QS, S} = reaped(Q, S0),
     %% After a restart, recover already requeued inflight items,
-    %% so a nack for a ready item is a satisfied no-op (CLI
-    %% pull/nack run in separate processes).
-    case maps:is_key(Id, maps:get(inflight, QS)) orelse
-         in_ready(QS, Id) of
-        false -> {reply, {error, unknown}, S};
-        true -> {reply, ok, commit({nack, Q, Id}, S)}
+    %% so a nack for a ready item with its last (unspent) token
+    %% is a satisfied no-op (CLI pull/nack separate processes);
+    %% the event spends the token so it cannot ack afterwards.
+    case check_token(QS, Id, Token) of
+        ok -> {reply, ok, commit({nack, Q, Id}, S)};
+        {error, _} = E -> {reply, E, S}
     end.
+
+%% check_token: ok only for the item's current delivery token
+%% (inflight, or last token while ready after expiry/recover).
+%% Unknown id and bad token stay distinct typed errors.
+check_token(QS, Id, Token) ->
+    case current_token(QS, Id) of
+        unknown -> {error, unknown};
+        {ok, Current} ->
+            case is_binary(Token) andalso Current =/= none andalso
+                 byte_size(Token) =:= byte_size(Current) andalso
+                 crypto:hash_equals(Token, Current) of
+                true -> ok;
+                false -> {error, invalid_delivery_token}
+            end
+    end.
+current_token(QS, Id) ->
+    case maps:get(Id, maps:get(inflight, QS), none) of
+        {_Body, _Att, _Dl, Token} -> {ok, Token};
+        none ->
+            {Front, Back} = maps:get(ready, QS),
+            case [T || {IId, _B, _A, T} <- Front ++ Back, IId =:= Id] of
+                [{valid, Token}] -> {ok, Token};
+                [_SpentOrNone] -> {ok, none};
+                [] -> unknown
+            end
+    end.
+validate_batch(_QS, []) -> ok;
+validate_batch(QS, Items) when is_list(Items) ->
+    case [I || I <- Items,
+               not (is_tuple(I) andalso tuple_size(I) =:= 2)] of
+        [_ | _] -> {error, delivery_token_required};
+        [] ->
+            Unknown = [Id || {Id, _T} <- Items,
+                             current_token(QS, Id) =:= unknown],
+            Bad = [Id || {Id, T} <- Items,
+                         check_token(QS, Id, T) =:=
+                             {error, invalid_delivery_token}],
+            case {Unknown, Bad} of
+                {[], []} -> ok;
+                {[_ | _], _} -> {error, {unknown, Unknown}};
+                {_, _} -> {error, {invalid_delivery_token, Bad}}
+            end
+    end;
+validate_batch(_QS, _Items) -> {error, delivery_token_required}.
 
 handle_cast(_, S) -> {noreply, S}.
 handle_info(_, S) -> {noreply, S}.
+
+new_token() ->
+    << <<(hex_c(H)), (hex_c(L))>> ||
+        <<H:4, L:4>> <= crypto:strong_rand_bytes(16) >>.
+hex_c(N) when N < 10 -> $0 + N;
+hex_c(N) -> $a + N - 10.
 
 pull_n(Q, N, VisibilityMs, S0) ->
     {QS, S} = reaped(Q, S0),
@@ -232,9 +296,12 @@ pull_n(Q, N, VisibilityMs, S0) ->
                            infinity -> infinity;
                            Ms -> Now + Ms
                        end,
-            Ids = [Id || {Id, _Body, _Att} <- Taken],
-            S2 = commit({pull, Q, Ids, Deadline, Now}, S),
-            {[{Id, Body} || {Id, Body, _Att} <- Taken], S2}
+            Deliveries = [{Id, new_token()} ||
+                              {Id, _Body, _Att, _Old} <- Taken],
+            S2 = commit({pull, Q, Deliveries, Deadline, Now}, S),
+            Tokens = maps:from_list(Deliveries),
+            {[{Id, Body, maps:get(Id, Tokens)} ||
+                 {Id, Body, _Att, _Old} <- Taken], S2}
     end.
 
 %% Append event to log (fsync if queue_sync), then apply it.
@@ -318,14 +385,20 @@ apply_event({push_batch, Q, Items}, Queues) ->
         lists:foldl(fun({Id, Body}, A) -> enqueue(A, Id, Body, 0) end,
                     QS, Items)
     end, Queues);
-apply_event({pull, Q, Ids, Deadline, Now}, Queues) ->
+apply_event({pull, Q, Deliveries, Deadline, Now}, Queues) ->
+    %% New log: [{Id, Token}]. Legacy log: [Id] (token none;
+    %% restart recovery requeues it before any ack can land).
+    Pairs = [{Id, Token} || {Id, Token} <- Deliveries] ++
+            [{Id, none} || Id <- Deliveries, is_integer(Id)],
+    Tokens = maps:from_list(Pairs),
     update_q(Q, fun(QS0) ->
         %% Reproduce the live reap that preceded this pull.
         QS = reap(QS0, Now),
-        {Taken, QS2} = take_ready(QS, length(Ids)),
+        {Taken, QS2} = take_ready(QS, length(Pairs)),
         Inflight = lists:foldl(
-            fun({Id, Body, Att}, Acc) ->
-                Acc#{Id => {Body, Att + 1, Deadline}}
+            fun({Id, Body, Att, _Old}, Acc) ->
+                Acc#{Id => {Body, Att + 1, Deadline,
+                             maps:get(Id, Tokens, none)}}
             end, maps:get(inflight, QS2), Taken),
         QS2#{inflight := Inflight,
              min_dl := min_dl(maps:get(min_dl, QS2), Deadline)}
@@ -343,27 +416,32 @@ apply_event({ack_batch, Q, Ids}, Queues) ->
 apply_event({nack, Q, Id}, Queues) ->
     update_q(Q, fun(QS) ->
         case maps:take(Id, maps:get(inflight, QS)) of
-            error -> QS;
-            {{Body, Att, _Dl}, Inflight2} ->
-                requeue(QS#{inflight := Inflight2}, Id, Body, Att)
+            error -> spend_token(QS, Id);
+            {{Body, Att, _Dl, _Token}, Inflight2} ->
+                requeue(QS#{inflight := Inflight2}, Id, Body, Att,
+                        spent)
         end
     end, Queues).
 
+%% Nack of a ready (recovered/expired) item: keep it ready,
+%% spend its token so neither ack nor nack can reuse it.
+spend_token(QS, Id) ->
+    {Front, Back} = maps:get(ready, QS),
+    Spend = fun({IId, B, A, _T}) when IId =:= Id -> {IId, B, A, spent};
+               (I) -> I end,
+    QS#{ready := {[Spend(I) || I <- Front],
+                  [Spend(I) || I <- Back]}}.
+
 ack_one(QS, Id) ->
     {Front, Back} = maps:get(ready, QS),
-    Front2 = [I || I = {IId, _B, _A} <- Front, IId =/= Id],
-    Back2 = [I || I = {IId, _B, _A} <- Back, IId =/= Id],
+    Front2 = [I || I = {IId, _B, _A, _T} <- Front, IId =/= Id],
+    Back2 = [I || I = {IId, _B, _A, _T} <- Back, IId =/= Id],
     Removed = (length(Front) - length(Front2)) +
               (length(Back) - length(Back2)),
     QS#{inflight := maps:remove(Id, maps:get(inflight, QS)),
         ready := {Front2, Back2},
         ready_n := maps:get(ready_n, QS) - Removed}.
 
-known_id(QS, Id) ->
-    maps:is_key(Id, maps:get(inflight, QS)) orelse in_ready(QS, Id).
-in_ready(QS, Id) ->
-    {Front, Back} = maps:get(ready, QS),
-    lists:any(fun({IId, _B, _A}) -> IId =:= Id end, Front ++ Back).
 
 update_q(Q, Fun, Queues) ->
     Queues#{Q => Fun(maps:get(Q, Queues, new_qs()))}.
@@ -373,7 +451,7 @@ new_qs() -> #{ready => {[], []}, ready_n => 0, inflight => #{},
 
 enqueue(QS, Id, Body, Att) ->
     {Front, Back} = maps:get(ready, QS),
-    QS#{ready := {Front, [{Id, Body, Att} | Back]},
+    QS#{ready := {Front, [{Id, Body, Att, none} | Back]},
         ready_n := maps:get(ready_n, QS) + 1,
         next := max(maps:get(next, QS), Id + 1)}.
 
@@ -388,12 +466,15 @@ take_n(N, [H | T], Back, Acc) -> take_n(N - 1, T, Back, [H | Acc]);
 take_n(_N, [], [], Acc) -> {lists:reverse(Acc), {[], []}};
 take_n(N, [], Back, Acc) -> take_n(N, lists:reverse(Back), [], Acc).
 
-requeue(QS, Id, Body, Att) when Att >= ?MAX_ATTEMPTS ->
+%% requeue/5 token state in ready: {valid, Token} after expiry
+%% or restart recovery (last holder may still ack), spent
+%% after nack, none for a never-delivered/legacy item.
+requeue(QS, Id, Body, Att, _TokState) when Att >= ?MAX_ATTEMPTS ->
     QS#{dlq_rev := [{Id, Body} | maps:get(dlq_rev, QS)],
         dlq_n := maps:get(dlq_n, QS) + 1};
-requeue(QS, Id, Body, Att) ->
+requeue(QS, Id, Body, Att, TokState) ->
     {Front, Back} = maps:get(ready, QS),
-    QS#{ready := {Front, [{Id, Body, Att} | Back]},
+    QS#{ready := {Front, [{Id, Body, Att, TokState} | Back]},
         ready_n := maps:get(ready_n, QS) + 1}.
 
 %% Reap expired inflight of one queue. In-memory only: after a
@@ -412,14 +493,14 @@ reap(QS, Now) ->
         Min when Min > Now -> QS;
         _ ->
             {Expired, Kept} = lists:partition(
-                fun({_Id, {_B, _A, Dl}}) ->
+                fun({_Id, {_B, _A, Dl, _T}}) ->
                     is_integer(Dl) andalso Dl =< Now
                 end, maps:to_list(maps:get(inflight, QS))),
             QS1 = QS#{inflight := maps:from_list(Kept),
                       min_dl := min_deadline(Kept)},
             lists:foldl(
-                fun({Id, {Body, Att, _Dl}}, Acc) ->
-                    requeue(Acc, Id, Body, Att)
+                fun({Id, {Body, Att, _Dl, Token}}, Acc) ->
+                    requeue(Acc, Id, Body, Att, {valid, Token})
                 end, QS1, lists:sort(Expired))
     end.
 
@@ -427,8 +508,9 @@ reap_all_inflight(QS) ->
     Inflight = maps:get(inflight, QS),
     QS1 = QS#{inflight := #{}, min_dl := none},
     lists:foldl(
-        fun({Id, {Body, Att, _Dl}}, Acc) -> requeue(Acc, Id, Body, Att) end,
-        QS1, lists:sort(maps:to_list(Inflight))).
+        fun({Id, {Body, Att, _Dl, Token}}, Acc) ->
+            requeue(Acc, Id, Body, Att, {valid, Token})
+        end, QS1, lists:sort(maps:to_list(Inflight))).
 
 min_dl(none, Dl) -> Dl;
 min_dl(Min, infinity) -> Min;
@@ -437,18 +519,25 @@ min_dl(Min, Dl) -> min(Min, Dl).
 
 min_deadline([]) -> none;
 min_deadline(Kept) ->
-    lists:foldl(fun({_Id, {_B, _A, Dl}}, Acc) -> min_dl(Acc, Dl) end,
+    lists:foldl(fun({_Id, {_B, _A, Dl, _T}}, Acc) -> min_dl(Acc, Dl) end,
                 none, Kept).
 
-%% Legacy shape: #{Q => #{items, inflight, dlq, next}} with
-%% inflight entries {Body, Att} | {Body, Att, Deadline}.
+%% Snapshot shape: #{Q => #{items, inflight, dlq, next}}.
+%% Current items {Id, Body, Att, TokState}, inflight
+%% {Body, Att, Deadline, Token}; legacy items {Id, Body, Att}
+%% and inflight {Body, Att} | {Body, Att, Deadline} load with
+%% token none (recovery requeues before any ack can land).
 from_legacy(Legacy) ->
     maps:map(fun(_Q, S) ->
-        Items = maps:get(items, S, []),
+        Items = [case I of
+                     {Id, Body, Att} -> {Id, Body, Att, none};
+                     {_, _, _, _} -> I
+                 end || I <- maps:get(items, S, [])],
         Dlq = maps:get(dlq, S, []),
         Inflight = maps:map(
-            fun(_Id, {Body, Att}) -> {Body, Att, infinity};
-               (_Id, {Body, Att, Dl}) -> {Body, Att, Dl}
+            fun(_Id, {Body, Att}) -> {Body, Att, infinity, none};
+               (_Id, {Body, Att, Dl}) -> {Body, Att, Dl, none};
+               (_Id, {Body, Att, Dl, Token}) -> {Body, Att, Dl, Token}
             end, maps:get(inflight, S, #{})),
         #{ready => {Items, []}, ready_n => length(Items),
           inflight => Inflight,

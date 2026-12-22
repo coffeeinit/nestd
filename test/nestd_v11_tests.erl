@@ -67,8 +67,9 @@ a1_data_token_separate() ->
     Hdrs = [{"x-nestd-ts", integer_to_list(Ts)},
             {"x-nestd-nonce", binary_to_list(Nonce)},
             {"x-nestd-signature", binary_to_list(Sig)}],
-    {401, Resp} = req(post, "/operator/cli", Hdrs, Body),
-    %% Generic 401: no reason oracle.
+    %% Valid data credential, insufficient role: 403 (RBAC),
+    %% still no reason oracle in the body.
+    {403, Resp} = req(post, "/operator/cli", Hdrs, Body),
     ?assertEqual(nomatch, string:find(Resp, "bad_signature")),
     ok.
 
@@ -413,10 +414,13 @@ b6_sql() ->
 b7_queue() ->
     ?assertMatch({error, {invalid_pull_batch_n, 0}},
                  nestd_queue:pull_batch("v11q", 0)),
-    ?assertEqual({error, unknown}, nestd_queue:ack("v11q", 999999)),
+    ?assertEqual({error, delivery_token_required},
+                 nestd_queue:ack("v11q", 999999)),
+    ?assertEqual({error, unknown},
+                 nestd_queue:ack("v11q", 999999, <<"t">>)),
     {ok, Id} = nestd_queue:push("v11q", <<"m">>),
-    {ok, Id, <<"m">>} = nestd_queue:pull("v11q"),
-    ok = nestd_queue:ack("v11q", Id),
+    {ok, Id, <<"m">>, Tok} = nestd_queue:pull("v11q"),
+    ok = nestd_queue:ack("v11q", Id, Tok),
     ok.
 
 b9_b10_waker_alarm() ->

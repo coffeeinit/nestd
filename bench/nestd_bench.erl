@@ -368,8 +368,8 @@ queue_single() ->
     N = 5000,
     {T, _} = timer:tc(fun() ->
         [begin {ok, Id} = nestd_queue:push(Q, <<"x">>),
-               {ok, Id, _} = nestd_queue:pull(Q),
-               ok = nestd_queue:ack(Q, Id) end
+               {ok, Id, _, Tok} = nestd_queue:pull(Q),
+               ok = nestd_queue:ack(Q, Id, Tok) end
          || _ <- lists:seq(1, N)]
     end),
     N / (T / 1000000).
@@ -383,7 +383,7 @@ queue_batch() ->
                {ok, Batch} = nestd_queue:pull_batch(Q, Size),
                Size = length(Batch),
                ok = nestd_queue:ack_batch(
-                      Q, [Id || {Id, _} <- Batch]) end
+                      Q, [{Id, Tok} || {Id, _, Tok} <- Batch]) end
          || _ <- lists:seq(1, Batches)]
     end),
     (Batches * Size) / (T / 1000000).
@@ -395,8 +395,8 @@ queue_sync_single() ->
         N = 300,
         {T, _} = timer:tc(fun() ->
             [begin {ok, Id} = nestd_queue:push(Q, <<"x">>),
-                   {ok, Id, _} = nestd_queue:pull(Q),
-                   ok = nestd_queue:ack(Q, Id) end
+                   {ok, Id, _, Tok} = nestd_queue:pull(Q),
+                   ok = nestd_queue:ack(Q, Id, Tok) end
              || _ <- lists:seq(1, N)]
         end),
         N / (T / 1000000)

@@ -3,18 +3,28 @@
 %% /kv/:ns/:key /queue/:name/push|pull /pubsub/:topic/publish
 %% /rpc/:binding/:id /sql/:db/:table /fleet/owner/:c/:i
 %% /deploy/current /operator/status (HMAC-signed if secret set)
+%% v1.2.1 chaos hardening: strict request line/header grammar
+%% (method token, origin-form path, HTTP/1.0|1.1, no obs-fold,
+%% no Transfer-Encoding ambiguity, single Host), and every
+%% route exception becomes a JSON 500/503 response instead of
+%% a crashed connection process with an empty reply.
 -module(nestd_http).
 -behaviour(gen_server).
--export([start_link/0, port/0, bind_ip/0]).
+-export([start_link/0, port/0, bind_ip/0, route/4, status_text/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 %% Env wins so CLI client commands (cell send/list/inspect, which
 %% do not start the app) target the same port as the daemon.
 port() ->
+    %% Invalid env falls back instead of crashing CLI callers;
+    %% boot validation (nestd_app) rejects it for the daemon.
     case os:getenv("NESTD_HTTP_PORT") of
         false -> application:get_env(nestd, http_port, 8787);
-        V -> list_to_integer(V)
+        V -> case (catch list_to_integer(string:trim(V))) of
+                 I when is_integer(I), I >= 1, I =< 65535 -> I;
+                 _ -> application:get_env(nestd, http_port, 8787)
+             end
     end.
 
 %% Bind 127.0.0.1 by default; NESTD_BIND=0.0.0.0 explicit public.
@@ -58,7 +68,14 @@ handle_conn(Sock) ->
     case recv_request(Sock, <<>>, Deadline) of
         {ok, Method, Path, Headers, Body} ->
             catch nestd_telemetry:inc(http_requests),
-            {Code, CType, Resp} = route(Method, Path, Headers, Body),
+            {Code, CType, Resp} =
+                try route(Method, Path, Headers, Body) of
+                    {C, T, R} when is_integer(C), is_binary(R) -> {C, T, R};
+                    _ -> json(500, #{error => <<"internal">>})
+                catch throw:bad_json ->
+                          json(400, #{error => <<"invalid_json">>});
+                      _:_ -> json(500, #{error => <<"internal">>})
+                end,
             Route = hd(segments(hd(binary:split(Path, <<"?">>))) ++ [<<>>]),
             catch nestd_telemetry:inc({http_route, Route, Code}),
             catch nestd_telemetry:observe(
@@ -106,16 +123,11 @@ recv_body(Sock, Head, Body, Len, Deadline) ->
            case byte_size(Body) >= Len of
                true ->
                    [Line | HeaderLines] = Lines,
-                   case binary:split(Line, <<" ">>, [global]) of
-                       [Method, Path, _Ver] when Method =/= <<>>, Path =/= <<>> ->
-                           case lists:any(fun(L) -> byte_size(L) > 8192 end,
-                                          HeaderLines) of
-                               true -> {error, bad_request};
-                               false -> {ok, Method, Path,
-                                         parse_headers(HeaderLines),
-                                         binary:part(Body, 0, Len)}
-                           end;
-                       _ -> {error, bad_request}
+                   case valid_request(Line, HeaderLines) of
+                       {ok, Method, Path} ->
+                           {ok, Method, Path, parse_headers(HeaderLines),
+                            binary:part(Body, 0, Len)};
+                       error -> {error, bad_request}
                    end;
                false ->
                    case recv_chunk(Sock, Deadline) of
@@ -137,6 +149,55 @@ recv_chunk(Sock, Deadline) ->
         true -> {error, timeout};
         false -> gen_tcp:recv(Sock, 0, min(Remaining, 5000))
     end.
+%% Strict request grammar. Anything else is a 400 before
+%% routing/auth: no absolute-form, no control bytes, no
+%% obs-fold, no Transfer-Encoding (chunked unsupported; TE+CL
+%% ambiguity is a smuggling vector), at most one Host.
+valid_request(Line, HeaderLines) ->
+    case binary:split(Line, <<" ">>, [global]) of
+        [Method, Path, Version]
+          when Version =:= <<"HTTP/1.1">>; Version =:= <<"HTTP/1.0">> ->
+            case valid_token(Method) andalso valid_path(Path) andalso
+                 valid_headers(HeaderLines) of
+                true -> {ok, Method, Path};
+                false -> error
+            end;
+        _ -> error
+    end.
+valid_path(<<"/", _/binary>> = Path) ->
+    byte_size(Path) =< 8192 andalso
+    lists:all(fun(C) -> C > 32 andalso C < 127 end,
+              binary_to_list(Path));
+valid_path(_) -> false.
+valid_token(<<>>) -> false;
+valid_token(B) ->
+    lists:all(fun(C) ->
+                  (C >= $A andalso C =< $Z) orelse
+                  (C >= $a andalso C =< $z) orelse
+                  (C >= $0 andalso C =< $9) orelse
+                  lists:member(C, "!#$%&'*+-.^_`|~")
+              end, binary_to_list(B)).
+valid_headers(Lines) ->
+    length(Lines) =< 100 andalso
+    lists:all(fun valid_header/1, Lines) andalso
+    header_count(<<"transfer-encoding">>, Lines) =:= 0 andalso
+    header_count(<<"host">>, Lines) =< 1.
+valid_header(L) when byte_size(L) > 8192 -> false;
+valid_header(<<C, _/binary>>) when C =:= $\s; C =:= $\t -> false;
+valid_header(L) ->
+    case binary:split(L, <<":">>) of
+        [Name, Value] ->
+            valid_token(Name) andalso
+            lists:all(fun(C) -> C =:= $\t orelse
+                                (C >= 32 andalso C < 127) end,
+                      binary_to_list(Value));
+        _ -> false
+    end.
+header_count(Name, Lines) ->
+    length([1 || L <- Lines,
+                 [K, _V] <- [binary:split(L, <<":">>)],
+                 string:lowercase(K) =:= Name]).
+
 parse_headers(Lines) ->
     maps:from_list([{string:lowercase(string:trim(K)), string:trim(V)}
                     || L <- Lines, [K, V] <- [binary:split(L, <<":">>)]]).
@@ -167,7 +228,9 @@ content_length(Head) ->
 status_text(200) -> "OK"; status_text(400) -> "Bad Request";
 status_text(401) -> "Unauthorized"; status_text(403) -> "Forbidden";
 status_text(404) -> "Not Found"; status_text(413) -> "Payload Too Large";
+status_text(409) -> "Conflict";
 status_text(429) -> "Too Many Requests";
+status_text(500) -> "Internal Server Error";
 status_text(502) -> "Bad Gateway"; status_text(503) -> "Service Unavailable";
 status_text(_) -> "Status".
 
@@ -179,7 +242,8 @@ route(<<"GET">>, Path0, Headers, Body) ->
         <<"/health">> -> health_body();
         <<"/.well-known/nestd/health">> -> health_body();
         <<"/metrics">> ->
-            case data_auth(<<"GET">>, <<"/metrics">>, Headers, Body) of
+            case data_auth(<<"GET">>, <<"/metrics">>, [<<"metrics">>],
+                           Headers, Body) of
                 {error, Resp} -> Resp;
                 ok -> metrics_body()
             end;
@@ -198,21 +262,23 @@ route_general(Method, Path0, Headers, Body) ->
         false -> route_segs(Method, Path, Path0, Segs, Headers, Body)
     end.
 bad_segment(S) ->
+    Lower = string:lowercase(S),
     S =:= <<".">> orelse S =:= <<"..">> orelse
-    binary:match(string:lowercase(S), <<"%2e">>) =/= nomatch orelse
+    binary:match(Lower, [<<"%2e">>, <<"%2f">>, <<"%5c">>,
+                         <<"%00">>]) =/= nomatch orelse
     binary:match(S, <<"\\">>) =/= nomatch.
 route_segs(Method, Path, Path0, Segs, Headers, Body) ->
     case Segs of
         [<<"assets">> | Rest] when Method =:= <<"GET">> ->
             AssetPath = iolist_to_binary(lists:join(<<"/">>, Rest)),
-            case nestd_assets:serve(AssetPath) of
+            case (catch nestd_assets:serve(AssetPath)) of
                 {ok, CType, Bin} -> {200, CType, Bin};
                 {error, traversal} -> json(403, #{error => <<"traversal">>});
-                {error, not_found} -> json(404, #{error => <<"not_found">>})
+                _ -> json(404, #{error => <<"not_found">>})
             end;
         [<<"operator">> | _] -> operator(Method, Path, Headers, Body);
         _ ->
-            case data_auth(Method, Path, Headers, Body) of
+            case data_auth(Method, Path, Segs, Headers, Body) of
                 {error, Resp} -> Resp;
                 ok -> guarded_route(Method, Segs, Path0, Body)
             end
@@ -244,50 +310,95 @@ guarded_route(Method, Segs, Path0, Body) ->
                 _ ->
                     try route2(Method, Segs, Path0, Body)
                     catch throw:bad_json ->
-                              json(400, #{error => <<"invalid_json">>})
+                              json(400, #{error => <<"invalid_json">>});
+                          error:{corrupt, _} ->
+                              json(503, #{error => <<"store_unavailable">>});
+                          error:{error, {corrupt, _}} ->
+                              json(503, #{error => <<"store_unavailable">>});
+                          _:_ ->
+                              json(500, #{error => <<"internal">>})
                     after catch nestd_backpressure:release(http) end
             end
     end.
-data_auth(Method, Path, Headers, Body) ->
+%% RBAC: valid credential below the route's required role is
+%% 403 forbidden; missing/invalid credential is generic 401
+%% (no oracle for which check failed).
+data_auth(Method, Path, Segs, Headers, Body) ->
     case nestd_auth:data_auth_required() of
         false -> ok;
         true ->
-            case nestd_auth:authorized(Headers, Method, Path, Body) of
-                ok -> ok;
+            Required = nestd_auth:required_role(Method, Segs),
+            case nestd_auth:role(Headers, Method, Path, Body) of
+                {ok, Role} ->
+                    case nestd_auth:role_at_least(Role, Required) of
+                        true -> ok;
+                        false -> {error, json(403,
+                                              #{error => <<"forbidden">>,
+                                                required_role =>
+                                                    atom_to_binary(Required, utf8)})}
+                    end;
                 {error, _Reason} ->
-                    %% Generic 401: no oracle for which check failed.
                     {error, json(401, #{error => <<"unauthorized">>})}
             end
     end.
 operator(Method, Path, Headers, Body) ->
     case nestd_auth:auth_required() of
-        false -> operator_run(Method, Path, Body, false);
+        false -> operator_run(Method, Path, Body, admin);
         true ->
-            Secret = nestd_auth:secret(),
-            Now = erlang:system_time(second),
-            case nestd_auth:verify(Secret, Method, Path, Body, Headers, Now) of
-                ok -> operator_run(Method, Path, Body, true);
-                {error, _Reason} ->
-                    json(401, #{error => <<"unauthorized">>})
+            case nestd_auth:role(Headers, Method, Path, Body) of
+                {ok, Role} ->
+                    case nestd_auth:role_at_least(Role, operator) of
+                        true -> operator_run(Method, Path, Body, Role);
+                        false -> json(403, #{error => <<"forbidden">>,
+                                             required_role => <<"operator">>})
+                    end;
+                {error, _} ->
+                    %% Legacy operator-secret HMAC = admin.
+                    Secret = nestd_auth:secret(),
+                    Now = erlang:system_time(second),
+                    case nestd_auth:verify(Secret, Method, Path, Body,
+                                           Headers, Now) of
+                        ok -> operator_run(Method, Path, Body, admin);
+                        {error, _Reason} ->
+                            json(401, #{error => <<"unauthorized">>})
+                    end
             end
     end.
 
-operator_run(<<"POST">>, <<"/operator/cli">>, Body, _Signed) ->
+operator_run(<<"POST">>, <<"/operator/cli">>, Body, Role) ->
+    %% Args must be all strings: silently dropping non-strings
+    %% would dispatch a different command than the caller sent.
     Args = case (catch nestd_json:decode(Body)) of
-               #{<<"args">> := List} when is_list(List) ->
-                   [binary_to_list(A) || A <- List, is_binary(A)];
+               #{<<"args">> := List} when is_list(List),
+                                          length(List) =< 64 ->
+                   case lists:all(
+                          fun(A) -> is_binary(A) andalso
+                                    byte_size(A) =< 4096 end, List) of
+                       true -> [binary_to_list(A) || A <- List];
+                       false -> []
+                   end;
                _ -> []
            end,
     case Args of
         [] -> json(400, #{ok => false, error => <<"bad_args">>});
         _ ->
-            case nestd_cli:operator_dispatch(Args) of
-                {ok, Out} -> json(200, #{ok => true, output => Out});
-                {error, Err} -> json(200, #{ok => false, error => Err})
+            Required = nestd_auth:cli_required_role(Args),
+            case nestd_auth:role_at_least(Role, Required) of
+                false ->
+                    json(403, #{ok => false, error => <<"forbidden">>,
+                                required_role =>
+                                    atom_to_binary(Required, utf8)});
+                true ->
+                    case nestd_cli:operator_dispatch(Args, Role) of
+                        {ok, Out} -> json(200, #{ok => true, output => Out});
+                        {error, Err} ->
+                            json(200, #{ok => false, error => Err})
+                    end
             end
     end;
-operator_run(_Method, _Path, _Body, Signed) ->
-    json(200, #{operator => true, signed => Signed}).
+operator_run(_Method, _Path, _Body, Role) ->
+    json(200, #{operator => true, signed => true,
+                role => atom_to_binary(Role, utf8)}).
 
 route2(<<"POST">>, Segs, _Path0, Body) ->
     case Segs of
@@ -296,51 +407,48 @@ route2(<<"POST">>, Segs, _Path0, Body) ->
             case nestd_router:send(b2l(Class), b2l(Id), Msg) of
                 {ok, State} ->
                     json(200, #{ok => true,
-                                count => maps:get(count, State)});
+                                count => maps:get(count, State, 0)});
                 {error, {owned_by, _, _}} ->
                     json(409, #{error => <<"owned_by_other_node">>});
                 {error, _} -> json(503, #{error => <<"cell_unavailable">>})
             end;
         [<<"queue">>, Name, <<"push">>] ->
-            {ok, Id} = nestd_queue:push(b2l(Name), msg_field(Body)),
-            json(200, #{ok => true, id => Id});
+            case nestd_queue:push(b2l(Name), msg_field(Body)) of
+                {ok, Id} -> json(200, #{ok => true, id => Id});
+                {error, _} -> json(503, #{error => <<"queue_unavailable">>})
+            end;
         [<<"queue">>, Name, <<"pull">>] ->
             case nestd_queue:pull(b2l(Name)) of
                 empty -> json(200, #{empty => true});
-                {ok, Id, Msg} -> json(200, #{id => Id, message => Msg})
+                {ok, Id, Msg, Token} ->
+                    json(200, #{id => Id, message => Msg,
+                                delivery_token => Token});
+                {error, _} -> json(503, #{error => <<"queue_unavailable">>})
             end;
         [<<"queue">>, Name, <<"ack">>] ->
-            Id = json_id(Body),
-            case nestd_queue:ack(b2l(Name), Id) of
-                ok -> json(200, #{ok => true});
-                {error, unknown} -> json(404, #{error => <<"unknown_id">>})
-            end;
+            queue_ack_nack(ack, Name, Body);
         [<<"queue">>, Name, <<"nack">>] ->
-            Id = json_id(Body),
-            case nestd_queue:nack(b2l(Name), Id) of
-                ok -> json(200, #{ok => true});
-                {error, unknown} -> json(404, #{error => <<"unknown_id">>})
-            end;
+            queue_ack_nack(nack, Name, Body);
         [<<"pubsub">>, Topic, <<"publish">>] ->
-            {ok, N} = nestd_pubsub:publish(b2l(Topic), msg_field(Body)),
-            json(200, #{ok => true, delivered => N});
+            case (catch nestd_pubsub:publish(b2l(Topic),
+                                              msg_field(Body))) of
+                {ok, N} -> json(200, #{ok => true, delivered => N});
+                _ -> json(503, #{error => <<"pubsub_unavailable">>})
+            end;
         [<<"rpc">>, Binding, Id] ->
             Rpc = fun() -> nestd_rpc:call(b2l(Binding), b2l(Id), msg_field(Body)) end,
             case (catch nestd_breaker:call({rpc, Binding}, Rpc)) of
                 {error, {circuit_open, _}} ->
                     json(503, #{error => <<"circuit_open">>});
                 {ok, State} -> json(200, #{ok => true,
-                                           count => maps:get(count, State)});
-                {error, Reason} ->
-                    json(502, #{error => iolist_to_binary(
-                                  io_lib:format("~p", [Reason]))})
+                                           count => maps:get(count, State, 0)});
+                _ -> json(502, #{error => <<"rpc_error">>})
             end;
         [<<"sql">>, Db, Table] ->
             Row = decode_json(Body),
             case nestd_sql:insert(b2l(Db), b2l(Table), Row) of
                 {ok, N} -> json(200, #{ok => true, rows => N});
-                {error, Reason} ->
-                    json(400, #{error => atom_to_binary(Reason, utf8)})
+                {error, Reason} -> sql_error(Reason)
             end;
         _ -> json(404, #{error => <<"not_found">>})
     end;
@@ -355,7 +463,7 @@ route2(<<"GET">>, Segs, Path0, _) ->
                     Page = lists:sublist(
                              lists:nthtail(min(Offset, length(Msgs)), Msgs),
                              Limit),
-                    json(200, #{count => maps:get(count, State),
+                    json(200, #{count => maps:get(count, State, 0),
                                 messages => Page,
                                 total => length(Msgs),
                                 offset => Offset, limit => Limit})
@@ -363,18 +471,25 @@ route2(<<"GET">>, Segs, Path0, _) ->
         [<<"kv">>, Ns, Key] ->
             case nestd_kv:get(b2l(Ns), b2l(Key)) of
                 {ok, V} -> json(200, #{value => V});
-                not_found -> json(404, #{error => <<"not_found">>})
+                not_found -> json(404, #{error => <<"not_found">>});
+                {error, _} ->
+                    json(503, #{error => <<"store_unavailable">>})
             end;
         [<<"sql">>, Db, Table] ->
             case nestd_sql:select(b2l(Db), b2l(Table)) of
                 {ok, Rows} -> json(200, #{rows => Rows});
-                {error, Reason} ->
-                    json(400, #{error => atom_to_binary(Reason, utf8)})
+                {error, Reason} -> sql_error(Reason)
             end;
         [<<"fleet">>, <<"owner">>, Class, Id] ->
             case nestd_fleet:owner(b2l(Class), b2l(Id)) of
-                {ok, Rec} -> json(200, #{node => list_to_binary(maps:get(node, Rec)),
-                                         epoch => maps:get(epoch, Rec)});
+                {ok, Rec} ->
+                    Node = case maps:get(node, Rec, <<>>) of
+                               B when is_binary(B) -> B;
+                               L when is_list(L) -> list_to_binary(L);
+                               _ -> <<>>
+                           end,
+                    json(200, #{node => Node,
+                                epoch => maps:get(epoch, Rec, 0)});
                 not_found -> json(404, #{error => <<"not_found">>})
             end;
         [<<"deploy">>, <<"current">>] ->
@@ -382,12 +497,38 @@ route2(<<"GET">>, Segs, Path0, _) ->
         _ -> json(404, #{error => <<"not_found">>})
     end;
 route2(<<"PUT">>, [<<"kv">>, Ns, Key], _Path0, Body) ->
-    V = maps:get(<<"value">>, decode_json(Body), <<>>),
-    ok = nestd_kv:put(b2l(Ns), b2l(Key), V),
-    json(200, #{ok => true});
+    case decode_json(Body) of
+        M when is_map(M) ->
+            V = maps:get(<<"value">>, M, <<>>),
+            case nestd_kv:put(b2l(Ns), b2l(Key), V) of
+                ok -> json(200, #{ok => true});
+                {error, _} ->
+                    json(503, #{error => <<"store_unavailable">>})
+            end;
+        _ -> throw(bad_json)
+    end;
 route2(<<"DELETE">>, [<<"kv">>, Ns, Key], _Path0, _) ->
-    nestd_kv:delete(b2l(Ns), b2l(Key)), json(200, #{ok => true});
+    case nestd_kv:delete(b2l(Ns), b2l(Key)) of
+        ok -> json(200, #{ok => true});
+        {error, _} -> json(503, #{error => <<"store_unavailable">>})
+    end;
 route2(_, _, _, _) -> json(404, #{error => <<"not_found">>}).
+
+%% SQL reasons may be atoms or tuples; never crash formatting
+%% one, never leak internals beyond the error name.
+sql_error({corrupt, _}) ->
+    json(503, #{error => <<"store_unavailable">>});
+sql_error({store_write, _, _}) ->
+    json(503, #{error => <<"store_unavailable">>});
+sql_error({sql_log_write, _}) ->
+    json(503, #{error => <<"store_unavailable">>});
+sql_error(Reason) when is_atom(Reason) ->
+    json(400, #{error => atom_to_binary(Reason, utf8)});
+sql_error({Name, _}) when is_atom(Name) ->
+    json(400, #{error => atom_to_binary(Name, utf8)});
+sql_error({Name, _, _}) when is_atom(Name) ->
+    json(400, #{error => atom_to_binary(Name, utf8)});
+sql_error(_) -> json(400, #{error => <<"sql_error">>}).
 
 msg_field(<<>>) -> throw(bad_json);
 msg_field(Body) ->
@@ -400,9 +541,38 @@ decode_json(Body) ->
         {'EXIT', _} -> throw(bad_json);
         V -> V
     end.
-json_id(Body) ->
+%% ack/nack need {id, delivery_token} from the pull response
+%% ("token" accepted as alias). Missing token = 400, stale or
+%% foreign token = 409, unknown id = 404; nothing changes on
+%% any of those.
+queue_ack_nack(Op, Name, Body) ->
+    {Id, Token} = json_id_token(Body),
+    case Token of
+        none -> json(400, #{error => <<"delivery_token_required">>});
+        _ ->
+            Result = case Op of
+                         ack -> nestd_queue:ack(b2l(Name), Id, Token);
+                         nack -> nestd_queue:nack(b2l(Name), Id, Token)
+                     end,
+            case Result of
+                ok -> json(200, #{ok => true});
+                {error, unknown} ->
+                    json(404, #{error => <<"unknown_id">>});
+                {error, invalid_delivery_token} ->
+                    json(409, #{error => <<"invalid_delivery_token">>});
+                {error, _} ->
+                    json(503, #{error => <<"queue_unavailable">>})
+            end
+    end.
+json_id_token(Body) ->
     case decode_json(Body) of
-        #{<<"id">> := Id} when is_integer(Id) -> Id;
+        #{<<"id">> := Id} = M when is_integer(Id) ->
+            Token = case M of
+                        #{<<"delivery_token">> := T} when is_binary(T) -> T;
+                        #{<<"token">> := T} when is_binary(T) -> T;
+                        _ -> none
+                    end,
+            {Id, Token};
         _ -> throw(bad_json)
     end.
 page_params(Path0) ->

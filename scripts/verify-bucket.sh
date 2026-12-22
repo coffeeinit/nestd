@@ -83,6 +83,8 @@ printf 'two' > "$TMP/two.txt"
 printf 'three' > "$TMP/three.txt"
 
 s3api() { "$AWS" --endpoint-url "$NESTD_S3_ENDPOINT" s3api "$@"; }
+# Retry transient 5xx/network only (never conditional conflicts):
+s3api_retry() { i=1; while [ $i -le 3 ]; do OUT=$(s3api "$@" 2>"$TMP/err") && { printf '%s' "$OUT"; return 0; }; grep -qiE 'PreconditionFailed|412|ConditionalRequestConflict' "$TMP/err" && return 1; sleep $i; i=$((i+1)); done; return 1; }
 # aws prints ETag JSON-escaped: {"ETag": "\"abc\""}; normalise
 # to the quoted etag value If-Match expects.
 etag_of() {
@@ -103,9 +105,14 @@ else
 fi
 
 # --- step: conditional create (If-None-Match: *) ---------------------
-OUT=$(s3api put-object --bucket "$NESTD_S3_BUCKET" --key "$KEY" \
-        --body "$TMP/one.txt" --if-none-match '*' 2>"$TMP/err")
+OUT=$(s3api_retry put-object --bucket "$NESTD_S3_BUCKET" --key "$KEY" \
+        --body "$TMP/one.txt" --if-none-match '*')
 ETAG1=$(printf '%s' "$OUT" | etag_of)
+# SeaweedFS may omit ETag on conditional PUT: HEAD fallback.
+if [ -z "$ETAG1" ]; then
+    OUT=$(s3api head-object --bucket "$NESTD_S3_BUCKET" --key "$KEY" 2>/dev/null)
+    ETAG1=$(printf '%s' "$OUT" | etag_of)
+fi
 if [ -n "$ETAG1" ]; then
     pass "conditional create applies, ETag=$ETAG1"
 else

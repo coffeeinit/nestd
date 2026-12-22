@@ -75,12 +75,12 @@ kv_ttl() ->
 
 queue_retry_dlq() ->
     {ok, Id} = nestd_queue:push("jobs", <<"task">>),
-    {ok, Id, <<"task">>} = nestd_queue:pull("jobs"),
-    ok = nestd_queue:nack("jobs", Id),
-    {ok, Id, _} = nestd_queue:pull("jobs"),
-    ok = nestd_queue:nack("jobs", Id),
-    {ok, Id, _} = nestd_queue:pull("jobs"),
-    ok = nestd_queue:nack("jobs", Id),
+    {ok, Id, <<"task">>, T1} = nestd_queue:pull("jobs"),
+    ok = nestd_queue:nack("jobs", Id, T1),
+    {ok, Id, _, T2} = nestd_queue:pull("jobs"),
+    ok = nestd_queue:nack("jobs", Id, T2),
+    {ok, Id, _, T3} = nestd_queue:pull("jobs"),
+    ok = nestd_queue:nack("jobs", Id, T3),
     ?assertEqual([{Id, <<"task">>}], nestd_queue:dlq("jobs")),
     ?assertEqual(empty, nestd_queue:pull("jobs")).
 

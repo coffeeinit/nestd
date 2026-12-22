@@ -54,12 +54,12 @@ Regression tests: `test/nestd_v11_tests.erl` (22 tests, a1..m).
 | D1/D3 | CLI fallback only pre-send refused; bench honesty | fixed |
 | M | HTTP/JSON/assets/store modes/nft/metrics/LICENSE/systemd/escript | fixed |
 
-Honest unfixed / limits:
-- S3 backends must return ETag on conditional PUT; a backend
-  that omits it (some SeaweedFS versions) now fails diagnose
-  as ambiguous instead of HEAD-adopting. Verify on your bucket.
-- Secrets written before 1.2.1 use legacy AAD and decrypt once
-  for migration; rotate them to get name+version binding.
-- Queue ack has no per-delivery token (unknown ack is an error).
-- No TLS termination, no per-user RBAC (two shared credentials).
-- Multi-host partition soak unproven; trademark clearance not done.
+Fixed in 1.3.0: queue delivery token, legacy secret AAD
+auto-migration + sweep, TLS termination, RBAC roles,
+SeaweedFS ETag HEAD-fallback verify, local partition soak.
+
+Honest remaining (external only):
+- Real multi-host partition + real cloud bucket proof on
+  operator hardware; trademark clearance not done.
+- Delivery tokens stored with queue data (same trust boundary);
+  TLS cert rotation needs restart; no API mTLS.

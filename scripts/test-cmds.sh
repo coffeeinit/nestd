@@ -80,7 +80,7 @@ fi
 
 echo "== CLI: basics =="
 run_case "help"           "usage: nestd" cli help
-run_case "version"        "nestd 1.2.1"  cli version
+run_case "version"        "nestd 1.3.0"  cli version
 run_case "diagnose"       "docker socket" cli diagnose
 run_case "alarms"         ""             cli alarms
 
@@ -119,11 +119,13 @@ echo "== CLI: queue =="
 run_case "queue push" "" cli_daemon queue push q1 hello-queue
 run_case "queue pull" "hello-queue" cli_daemon queue pull q1
 QID="$(printf '%s' "$LAST_OUT" | grep -o '[0-9]\+' | head -1)"
-run_case "queue ack"  "" cli_daemon queue ack q1 "${QID:-1}"
+QTOK="$(printf '%s' "$LAST_OUT" | grep -oE '[0-9a-f]{32}' | head -1)"
+run_case "queue ack"  "" cli_daemon queue ack q1 "${QID:-1}" "${QTOK:-bad}"
 run_case "queue push2" "" cli_daemon queue push q1 second
 run_case "queue pull2" "second" cli_daemon queue pull q1
 QID2="$(printf '%s' "$LAST_OUT" | grep -o '[0-9]\+' | head -1)"
-run_case "queue nack" "" cli_daemon queue nack q1 "${QID2:-2}"
+QTOK2="$(printf '%s' "$LAST_OUT" | grep -oE '[0-9a-f]{32}' | head -1)"
+run_case "queue nack" "" cli_daemon queue nack q1 "${QID2:-2}" "${QTOK2:-bad}"
 run_case "queue dlq"  "" cli_daemon queue dlq q1
 
 echo "== CLI: sql =="
@@ -145,7 +147,7 @@ run_case "backup restore" "files" cli backup restore "$TMP/backup.snap" "$TMP/re
 run_case "backup files on disk" "" test -n "$(find "$TMP/restored" -type f -print -quit 2>/dev/null)"
 
 echo "== CLI: daemon-client mode (operator API, no app start) =="
-run_case "daemon version"    "nestd 1.2.1" cli_daemon version
+run_case "daemon version"    "nestd 1.3.0" cli_daemon version
 run_case "daemon diagnose"   "docker socket" cli_daemon diagnose
 run_case "daemon alarms"     ""            cli_daemon alarms
 run_case "daemon kv put"     ""            cli_daemon kv put dns dkey dvalue
@@ -161,7 +163,7 @@ run_case "daemon object get" "daemon-object" cli_daemon object get dbkt k1
 run_case "daemon deploy current" "generation" cli_daemon deploy current
 run_case "daemon logs"       ""            cli_daemon logs agent one
 run_case "fast kv get"       "dvalue"      env NESTD_HTTP_PORT=$PORT bash scripts/nestd-fast.sh kv get dns dkey
-run_case "fast version"      "nestd 1.2.1" env NESTD_HTTP_PORT=$PORT bash scripts/nestd-fast.sh version
+run_case "fast version"      "nestd 1.3.0" env NESTD_HTTP_PORT=$PORT bash scripts/nestd-fast.sh version
 
 echo "== CLI: cell delete/gc =="
 run_case "cell delete"    "" cli cell delete agent one

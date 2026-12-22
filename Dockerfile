@@ -1,4 +1,4 @@
-# Nestd 1.2.1 - Ubuntu 24.04 + Erlang/OTP from apt.
+# Nestd 1.3.0 - Ubuntu 24.04 + Erlang/OTP from apt.
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \

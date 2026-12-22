@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.3.0 (2026-12-22) — production-final
+
+- Queue per-delivery ack/nack tokens (stale/foreign rejected,
+  HTTP 400/409/404, CLI token arg, legacy typed error).
+- RBAC data/operator/admin roles, TLS termination wired
+  (fail-closed partial config), legacy secret AAD auto-migration
+  + `migrate_legacy/0` sweep.
+- Chaos/fuzz v12 (16 tests): kill-9, disk-full, corrupt,
+  concurrent CAS/queue/SQL, HTTP/WS fuzz corpus, config/env
+  matrix; strict JSON/env/store/KV/SQL/config/HTTP/WS parsers,
+  stale CAS lock stealing, typed errors everywhere.
+- Prod ops: compose prod profile, systemd install + env example,
+  backup drill, upgrade compat, partition soak, SeaweedFS
+  ETag HEAD-fallback + retry verify, `scripts/prod-check.sh`.
+- Tests 227 + parity 87/87, test-cmds 62/62.
+
 ## 1.2.1 (2026-12-22) — deep-audit fix pass
 
 - Auth: separate `NESTD_DATA_TOKEN` (Bearer/WS) vs operator

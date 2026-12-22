@@ -5,10 +5,16 @@
 %% encrypted=false -- configure a key for real use.
 %% rotate/2 keeps the previous version verifiable during a grace
 %% window until expire_previous/1. Updates use store CAS retry.
+%% Legacy AAD migration: ciphertext written before name+version
+%% AAD binding (AAD <<"nestd-secret">>) stays readable; the
+%% first successful read (get/get_previous/verify) re-encrypts
+%% it in place under the bound AAD, same version/value, and
+%% migrate_legacy/0 sweeps every entry at once.
 -module(nestd_secrets).
 -compile({no_auto_import, [get/1, put/2]}).
 -export([put/2, get/1, rotate/2, get_previous/1, verify/2,
-         expire_previous/1, delete/1, list/0, diagnose/0]).
+         expire_previous/1, delete/1, list/0, diagnose/0,
+         migrate_legacy/0]).
 
 key() -> "secrets/state".
 
@@ -25,12 +31,94 @@ put(Name, Value) ->
                 end
             end)
     end.
-%% diagnose() -> #{encrypted, count, entries} (never values)
+%% diagnose() -> #{encrypted, count, entries, legacy_aad}
+%% (never values; legacy_aad counts current+previous entries
+%% still on the pre-binding AAD, 0 when no key is configured).
 diagnose() ->
     #{encrypted => key_material() =/= none andalso
                    key_material() =/= empty,
       count => length(list()),
-      entries => list()}.
+      entries => list(),
+      legacy_aad => legacy_count()}.
+
+legacy_count() ->
+    case key_material() of
+        none -> 0;
+        empty -> 0;
+        _ -> lists:sum([legacy_in_entry(Name, E) ||
+                           {Name, E} <- maps:to_list(load())])
+    end.
+legacy_in_entry(Name, E) ->
+    Cur = is_legacy(Name, maps:get(version, E), maps:get(value, E)),
+    Prev = case maps:get(previous, E, none) of
+               none -> 0;
+               P -> is_legacy(Name, maps:get(version, P),
+                              maps:get(value, P))
+           end,
+    Cur + Prev.
+%% Legacy iff bound AAD fails but legacy AAD decrypts.
+is_legacy(Name, Version, {aes_gcm, IV, Tag, Cipher}) ->
+    Key = derived_key(),
+    case crypto:crypto_one_time_aead(aes_256_gcm, Key, IV, Cipher,
+                                     aad(Name, Version), Tag, false) of
+        error ->
+            case crypto:crypto_one_time_aead(
+                   aes_256_gcm, Key, IV, Cipher,
+                   legacy_aad(), Tag, false) of
+                error -> 0;
+                _ -> 1
+            end;
+        _ -> 0
+    end;
+is_legacy(_Name, _Version, _Other) -> 0.
+
+%% migrate_legacy() -> {ok, MigratedCount} | {error, Reason}
+%% Re-encrypt every legacy-AAD current/previous entry under
+%% its bound name+version AAD (same version and value, fresh
+%% IV). Idempotent: a second run migrates 0. Entries that do
+%% not decrypt under either AAD are left untouched (typed
+%% decrypt_failed on read, as before).
+migrate_legacy() ->
+    case key_material() of
+        none -> {error, secret_key_not_configured};
+        empty -> {error, empty_secret_key};
+        _ ->
+            Names = maps:keys(load()),
+            Results = [migrate_entry(Name) || Name <- Names],
+            case [E || {error, _} = E <- Results] of
+                [E | _] -> E;
+                [] -> {ok, lists:sum([N || {ok, N} <- Results])}
+            end
+    end.
+migrate_entry(Name) ->
+    update(fun(M) ->
+        case maps:get(Name, M, none) of
+            none -> {M, {ok, 0}};
+            E ->
+                {E2, N} = migrate_slots(Name, E),
+                case N of
+                    0 -> {M, {ok, 0}};
+                    _ -> {M#{Name := E2}, {ok, N}}
+                end
+        end
+    end).
+migrate_slots(Name, E) ->
+    {Cur, N1} = migrate_slot(Name, maps:get(version, E),
+                             maps:get(value, E)),
+    {Prev, N2} = case maps:get(previous, E, none) of
+                     none -> {none, 0};
+                     P ->
+                         {V, N} = migrate_slot(
+                                    Name, maps:get(version, P),
+                                    maps:get(value, P)),
+                         {P#{value := V}, N}
+                 end,
+    {E#{value := Cur, previous := Prev}, N1 + N2}.
+migrate_slot(Name, Version, Stored) ->
+    case decrypt2(Name, Version, Stored) of
+        {ok, Bin, legacy} -> {encrypt(Name, Version, Bin), 1};
+        _ -> {Stored, 0}
+    end.
 
 rotate(Name, NewValue) -> put(Name, NewValue).
 
@@ -38,9 +126,12 @@ rotate(Name, NewValue) -> put(Name, NewValue).
 get(Name) ->
     case entry_of(Name) of
         none -> not_found;
-        E -> case decrypt(Name, maps:get(version, E),
-                          maps:get(value, E)) of
-                 {ok, V} -> {ok, V, maps:get(version, E)};
+        E -> case decrypt2(Name, maps:get(version, E),
+                           maps:get(value, E)) of
+                 {ok, V, legacy} ->
+                     _ = (catch migrate_entry(Name)),
+                     {ok, V, maps:get(version, E)};
+                 {ok, V, _} -> {ok, V, maps:get(version, E)};
                  {error, _} = Err -> Err
              end
     end.
@@ -48,9 +139,12 @@ get(Name) ->
 get_previous(Name) ->
     case entry_of(Name) of
         #{previous := Prev} when Prev =/= none ->
-            case decrypt(Name, maps:get(version, Prev),
-                         maps:get(value, Prev)) of
-                {ok, V} -> {ok, V, maps:get(version, Prev)};
+            case decrypt2(Name, maps:get(version, Prev),
+                          maps:get(value, Prev)) of
+                {ok, V, legacy} ->
+                    _ = (catch migrate_entry(Name)),
+                    {ok, V, maps:get(version, Prev)};
+                {ok, V, _} -> {ok, V, maps:get(version, Prev)};
                 {error, _} = Err -> Err
             end;
         _ -> not_found
@@ -159,17 +253,22 @@ encrypt(Name, Version, Value) ->
             {aes_gcm, IV, Tag, Cipher}
     end.
 
+legacy_aad() -> <<"nestd-secret">>.
+
 %% Typed decrypt errors. Plain entries are refused once a key is
-%% configured (no silent downgrade). Legacy AAD (pre-1.2.1,
-%% <<"nestd-secret">>) is accepted once for migration; new writes
-%% always bind name+version. Rotate legacy secrets to rebind.
-decrypt(_Name, _Version, {plain, Bin}) ->
+%% configured (no silent downgrade). Legacy AAD (pre-binding,
+%% <<"nestd-secret">>) decrypts tagged `legacy` so callers
+%% re-encrypt under the bound AAD; new writes always bind
+%% name+version. A legacy ciphertext copied to another
+%% name/version still decrypts until migrated -- migration on
+%% first read closes that window entry by entry.
+decrypt2(_Name, _Version, {plain, Bin}) ->
     case key_material() of
-        none -> {ok, Bin};
+        none -> {ok, Bin, plain};
         empty -> {error, empty_secret_key};
         _ -> {error, plain_secret_refused_key_configured}
     end;
-decrypt(Name, Version, {aes_gcm, IV, Tag, Cipher}) ->
+decrypt2(Name, Version, {aes_gcm, IV, Tag, Cipher}) ->
     case key_material() of
         none -> {error, secret_key_not_configured};
         empty -> {error, empty_secret_key};
@@ -180,14 +279,14 @@ decrypt(Name, Version, {aes_gcm, IV, Tag, Cipher}) ->
                 error ->
                     case crypto:crypto_one_time_aead(
                            aes_256_gcm, derived_key(), IV, Cipher,
-                           <<"nestd-secret">>, Tag, false) of
+                           legacy_aad(), Tag, false) of
                         error -> {error, decrypt_failed};
-                        Bin -> {ok, Bin}
+                        Bin -> {ok, Bin, legacy}
                     end;
-                Bin -> {ok, Bin}
+                Bin -> {ok, Bin, bound}
             end
     end;
-decrypt(_, _, _) -> {error, corrupt_secret_entry}.
+decrypt2(_, _, _) -> {error, corrupt_secret_entry}.
 
 %% Compare via hashes so length/content timing does not leak.
 same(A, B) ->

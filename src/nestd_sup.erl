@@ -12,7 +12,13 @@ init([]) ->
               {backpressure, nestd_backpressure},
               {breaker, nestd_breaker}, {ratelimit, nestd_ratelimit},
               {tracing, nestd_trace}],
-    Children = [child(M) || M <- Base] ++
+    %% TLS termination only when fully configured (partial
+    %% config already failed boot in nestd_app).
+    Tls = case nestd_tls:config() of
+              {ok, _} -> [child(nestd_tls)];
+              _ -> []
+          end,
+    Children = [child(M) || M <- Base] ++ Tls ++
                [child(M) || {F, M} <- Extras, nestd_features:enabled(F)],
     {ok, {{one_for_one, 5, 10}, Children}}.
 child(M) -> #{id => M, start => {M, start_link, []}, restart => permanent}.

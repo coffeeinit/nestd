@@ -108,8 +108,10 @@ bench_cmd "kv list (daemon)" "$RUNS" cli_daemon kv list bench
 bench_cmd "kv delete"     1 cli_daemon kv delete bench key
 bench_cmd "queue push (daemon)" "$RUNS" cli_daemon queue push benchq msg
 bench_cmd "queue pull (daemon)" "$RUNS" cli_daemon queue pull benchq
-bench_cmd "queue ack"     1 cli_daemon queue ack benchq 1
-bench_cmd "queue nack"    1 cli_daemon queue nack benchq 2
+queue_ack_bench() { local out id tok; out=$(cli_daemon queue pull benchq); id=$(printf '%s' "$out" | grep -o '[0-9]\+' | head -1); tok=$(printf '%s' "$out" | grep -oE '[0-9a-f]{32}' | head -1); cli_daemon queue ack benchq "$id" "$tok"; }
+queue_nack_bench() { cli_daemon queue push benchq nackmsg >/dev/null; local out id tok; out=$(cli_daemon queue pull benchq); id=$(printf '%s' "$out" | grep -o '[0-9]\+' | head -1); tok=$(printf '%s' "$out" | grep -oE '[0-9a-f]{32}' | head -1); cli_daemon queue nack benchq "$id" "$tok"; }
+bench_cmd "queue ack"     1 queue_ack_bench
+bench_cmd "queue nack"    1 queue_nack_bench
 bench_cmd "queue dlq (daemon)" "$RUNS" cli_daemon queue dlq benchq
 bench_cmd "sql create-table" 1 cli sql create-table benchdb t
 bench_cmd "sql insert (daemon)" "$RUNS" cli_daemon sql insert benchdb t '{"name":"x"}'

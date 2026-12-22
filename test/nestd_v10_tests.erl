@@ -89,12 +89,17 @@ b07_queue_ack_nack_http() ->
     {200, Push} = req(post, "/queue/b07/push", bearer(),
                       "{\"message\":\"job\"}"),
     #{<<"id">> := Id} = nestd_json:decode(list_to_binary(Push)),
-    {200, _} = req(post, "/queue/b07/pull", bearer(), "{}"),
-    {200, _} = req(post, "/queue/b07/nack", bearer(),
-                   "{\"id\":" ++ integer_to_list(Id) ++ "}"),
-    {200, _} = req(post, "/queue/b07/pull", bearer(), "{}"),
-    {200, _} = req(post, "/queue/b07/ack", bearer(),
-                   "{\"id\":" ++ integer_to_list(Id) ++ "}"),
+    {200, Pull1} = req(post, "/queue/b07/pull", bearer(), "{}"),
+    #{<<"delivery_token">> := Tok1} =
+        nestd_json:decode(list_to_binary(Pull1)),
+    AckBody = fun(T) -> "{\"id\":" ++ integer_to_list(Id) ++
+                        ",\"delivery_token\":\"" ++
+                        binary_to_list(T) ++ "\"}" end,
+    {200, _} = req(post, "/queue/b07/nack", bearer(), AckBody(Tok1)),
+    {200, Pull2} = req(post, "/queue/b07/pull", bearer(), "{}"),
+    #{<<"delivery_token">> := Tok2} =
+        nestd_json:decode(list_to_binary(Pull2)),
+    {200, _} = req(post, "/queue/b07/ack", bearer(), AckBody(Tok2)),
     {200, Empty} = req(post, "/queue/b07/pull", bearer(), "{}"),
     ?assert(binary:match(list_to_binary(Empty), <<"empty">>) =/= nomatch), ok.
 b08_history_cap_page() ->

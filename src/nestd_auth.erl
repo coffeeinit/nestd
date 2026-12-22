@@ -1,13 +1,32 @@
 %% Signed operator requests: HMAC-SHA256 over
 %% Method\nPath\nTimestamp\nNonce\nSHA256(Body), 30s window,
 %% nonce replay guard (ETS, entries expire with window).
+%%
+%% RBAC roles (data < operator < admin), Bearer or HMAC:
+%%   data     NESTD_DATA_TOKEN / data_token
+%%            cell/kv/queue/pubsub/rpc/sql + WS only.
+%%   operator NESTD_OPERATOR_TOKEN / operator_token
+%%            data routes + /metrics /fleet/* /deploy/* +
+%%            /operator/status + non-destructive /operator/cli.
+%%   admin    NESTD_ADMIN_TOKEN / admin_token
+%%            everything, incl. destructive operator CLI
+%%            (backup/restore, deploy/rollback/prune,
+%%            cell delete/gc).
+%% Compat: the legacy operator secret (HMAC, or Bearer on data
+%% routes when no data token is configured) is admin-equivalent
+%% -- it was full-power before roles existed; the CLI keeps
+%% signing with it. With a data token set it still does NOT
+%% work as a data-route Bearer (v1.2.1 separation kept).
+%% Valid credential, insufficient role -> forbidden (403);
+%% missing/invalid credential -> unauthorized (401).
 -module(nestd_auth).
 -behaviour(gen_server).
 -export([start_link/0, sign/6, verify/6, secret/0, secret_file/0,
          auth_required/0, data_auth_required/0, authorized/4,
          ensure_nonce_table/0, data_token/0, data_credential/0,
-         validate_boot/0,
-         token_equals/2]).
+         validate_boot/0, token_equals/2,
+         operator_token/0, admin_token/0, role/4, role_of_token/1,
+         required_role/2, role_at_least/2, cli_required_role/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -define(TAB, nestd_auth_nonces).
@@ -42,6 +61,89 @@ data_token() ->
     end.
 data_credential() ->
     case data_token() of none -> secret(); T -> T end.
+operator_token() -> role_token("NESTD_OPERATOR_TOKEN", operator_token).
+admin_token() -> role_token("NESTD_ADMIN_TOKEN", admin_token).
+role_token(Env, AppEnv) ->
+    case os:getenv(Env) of
+        false ->
+            case application:get_env(nestd, AppEnv, none) of
+                none -> none;
+                V -> to_bin(V)
+            end;
+        V -> list_to_binary(V)
+    end.
+%% role_of_token(Token) -> {ok, Role} | {error, bad_token}
+%% Bearer resolution. Operator secret counts only in fallback
+%% mode (no data token), matching data_credential/0.
+role_of_token(Token) when is_binary(Token) ->
+    T = string:trim(Token),
+    Candidates = [{admin, admin_token()},
+                  {operator, operator_token()},
+                  {data, data_token()}] ++
+                 case data_token() of
+                     none -> [{admin, secret()}];
+                     _ -> []
+                 end,
+    case [R || {R, Cred} <- Candidates, Cred =/= none,
+               token_equals(T, Cred)] of
+        [Role | _] -> {ok, Role};
+        [] -> {error, bad_token}
+    end;
+role_of_token(_) -> {error, bad_token}.
+role_rank(data) -> 1;
+role_rank(operator) -> 2;
+role_rank(admin) -> 3.
+role_at_least(Role, Required) ->
+    role_rank(Role) >= role_rank(Required).
+%% required_role(Method, Segs) -> data | operator | admin
+%% Segs are path segments (binaries). Health/assets are open
+%% and never reach here.
+required_role(_Method, [<<"metrics">>]) -> operator;
+required_role(_Method, [<<"fleet">> | _]) -> operator;
+required_role(_Method, [<<"deploy">> | _]) -> operator;
+required_role(_Method, [<<"operator">> | _]) -> operator;
+required_role(_Method, _Segs) -> data.
+%% Destructive operator CLI commands need admin; the rest
+%% (version/help/diagnose/alarms/cell send|list|inspect/logs,
+%% kv/queue/sql/object, deploy current|list) need operator.
+cli_required_role(["backup" | _]) -> admin;
+cli_required_role(["deploy", "rollback"]) -> admin;
+cli_required_role(["deploy", "prune" | _]) -> admin;
+cli_required_role(["deploy", Dir]) when Dir =/= "current",
+                                        Dir =/= "list" -> admin;
+cli_required_role(["cell", "delete" | _]) -> admin;
+cli_required_role(["cell", "gc" | _]) -> admin;
+cli_required_role(_) -> operator.
+%% role(Headers, Method, Path, Body) -> {ok, Role} | {error, _}
+%% Bearer if present, else HMAC against each role credential
+%% (only a matching signature consumes the nonce).
+role(Headers, Method, Path, Body) ->
+    case maps:get(<<"authorization">>, Headers, none) of
+        <<"Bearer ", Token/binary>> -> role_of_token(Token);
+        _ ->
+            %% Operator secret deliberately absent: it signs
+            %% operator routes only (nestd_http checks it there),
+            %% never data routes, when a data token is set.
+            Creds = [{admin, admin_token()},
+                     {operator, operator_token()},
+                     {data, data_token()}] ++
+                    case data_token() of
+                        none -> [{admin, secret()}];
+                        _ -> []
+                    end,
+            try_hmac([C || C = {_R, Cred} <- Creds, Cred =/= none],
+                     Method, Path, Body, Headers)
+    end.
+try_hmac([], _Method, _Path, _Body, _Headers) ->
+    {error, missing_signature};
+try_hmac([{Role, Cred} | Rest], Method, Path, Body, Headers) ->
+    case verify(Cred, Method, Path, Body, Headers,
+                erlang:system_time(second)) of
+        ok -> {ok, Role};
+        {error, bad_signature} ->
+            try_hmac(Rest, Method, Path, Body, Headers);
+        {error, _} = E -> E
+    end.
 token_equals(A, B) when is_binary(A), is_binary(B) ->
     byte_size(A) =:= byte_size(B) andalso crypto:hash_equals(A, B);
 token_equals(_, _) -> false.
@@ -49,20 +151,34 @@ token_equals(_, _) -> false.
 %% or data token, or data token == operator secret, refuses boot.
 %% A generated file secret is 64 hex chars and passes.
 validate_boot() ->
+    Named = [{operator_secret, secret()},
+             {data_token, data_token()},
+             {operator_token, operator_token()},
+             {admin_token, admin_token()}],
     Checks = [fun() -> check_secret(operator_secret, secret(),
                                      auth_required()) end,
-              fun() -> case data_token() of
-                           none -> ok;
-                           T -> check_secret(data_token, T, true)
-                       end end,
-              fun() -> case data_token() of
-                           none -> ok;
-                           T -> case token_equals(T, secret()) of
-                                    true -> {error, data_token_equals_operator_secret};
-                                    false -> ok
-                                end
-                       end end],
+              fun() -> check_role_tokens(Named) end,
+              fun() -> check_distinct(Named) end],
     first_error(Checks).
+%% Role tokens, when set, must be >=16 chars like the rest.
+check_role_tokens(Named) ->
+    first_error([fun() -> case V of
+                              none -> ok;
+                              _ -> check_secret(Name, V, true)
+                          end end
+                 || {Name, V} <- Named, Name =/= operator_secret]).
+%% No two credentials may be equal: a shared value would
+%% silently merge roles (data token == admin token etc.).
+check_distinct(Named) ->
+    Set = [{N, V} || {N, V} <- Named, V =/= none],
+    Pairs = [{A, B} || {A, VA} <- Set, {B, VB} <- Set, A < B,
+                       token_equals(VA, VB)],
+    case Pairs of
+        [] -> ok;
+        [{data_token, operator_secret} | _] ->
+            {error, data_token_equals_operator_secret};
+        [{A, B} | _] -> {error, {credentials_must_differ, A, B}}
+    end.
 check_secret(_Name, _S, false) -> ok;
 check_secret(_Name, S, true) when is_binary(S), byte_size(S) >= 16 -> ok;
 check_secret(Name, _S, true) -> {error, {secret_too_short, Name, min_16}}.
@@ -72,15 +188,12 @@ first_error([F | Rest]) ->
 to_bin(B) when is_binary(B) -> B;
 to_bin(L) when is_list(L) -> list_to_binary(L);
 to_bin(_) -> <<>>.
+%% authorized/4 kept for compat: ok for any valid role
+%% credential. Route enforcement uses role/4 + required_role/2.
 authorized(Headers, Method, Path, Body) ->
-    Cred = data_credential(),
-    Bearer = maps:get(<<"authorization">>, Headers, none),
-    case Bearer of
-        <<"Bearer ", Token/binary>> ->
-            case token_equals(string:trim(Token), Cred) of
-                true -> ok; false -> {error, bad_token} end;
-        _ -> verify(Cred, Method, Path, Body, Headers,
-                    erlang:system_time(second))
+    case role(Headers, Method, Path, Body) of
+        {ok, _Role} -> ok;
+        {error, _} = E -> E
     end.
 secret_file() -> filename:join(nestd_store:dir(), "operator.secret").
 secret() ->
@@ -122,13 +235,18 @@ verify(Secret, Method, Path, Body, Headers, NowSec) ->
             TsInt = case (catch binary_to_integer(Ts)) of
                         I when is_integer(I) -> I; _ -> -1 end,
             Expected = sign(Secret, Method, Path, Body, TsInt, Nonce),
-            cond_error(abs(NowSec - TsInt) > ?WINDOW, stale_timestamp,
-              cond_error(not token_equals(Expected, Sig), bad_signature,
-                check_nonce(Nonce, NowSec)))
+            %% Lazy: nonce is consumed ONLY by a valid signature
+            %% (eager arg evaluation would burn it on every
+            %% wrong-credential attempt in role/4's HMAC scan).
+            if abs(NowSec - TsInt) > ?WINDOW ->
+                   {error, stale_timestamp};
+               true ->
+                   case token_equals(Expected, Sig) of
+                       false -> {error, bad_signature};
+                       true -> check_nonce(Nonce, NowSec)
+                   end
+            end
     end.
-
-cond_error(true, Reason, _) -> {error, Reason};
-cond_error(false, _, Next) -> Next.
 
 ensure_nonce_table() ->
     case ets:info(?TAB) of

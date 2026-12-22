@@ -66,15 +66,15 @@ queue_dlq() ->
     ?assertEqual([{Id, <<"job">>}], nestd_queue:dlq(Q)),
     %% Ack path: pulled + acked never redelivers / dead-letters.
     {ok, Id2} = nestd_queue:push(Q, <<"ok-job">>),
-    {ok, Id2, <<"ok-job">>} = nestd_queue:pull(Q),
-    ok = nestd_queue:ack(Q, Id2),
+    {ok, Id2, <<"ok-job">>, Tok2} = nestd_queue:pull(Q),
+    ok = nestd_queue:ack(Q, Id2, Tok2),
     ?assertEqual(empty, nestd_queue:pull(Q)),
     ?assertEqual([{Id, <<"job">>}], nestd_queue:dlq(Q)).
 
 nack_cycle(_Q, _Id, 0) -> ok;
 nack_cycle(Q, Id, N) ->
-    {ok, Id, _Body} = nestd_queue:pull(Q),
-    ok = nestd_queue:nack(Q, Id),
+    {ok, Id, _Body, Tok} = nestd_queue:pull(Q),
+    ok = nestd_queue:nack(Q, Id, Tok),
     nack_cycle(Q, Id, N - 1).
 
 %% Workflow advances step by step and completes exactly once.

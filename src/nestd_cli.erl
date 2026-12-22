@@ -3,7 +3,8 @@
 %% parse/1 + dispatch/1 are the testable core (no halt);
 %% main/1 is the escript entry and keeps prior behaviour.
 -module(nestd_cli).
--export([main/1, parse/1, dispatch/1, help/0, operator_dispatch/1]).
+-export([main/1, parse/1, dispatch/1, help/0, operator_dispatch/1,
+         operator_dispatch/2]).
 
 help() ->
     "usage: nestd <command>\n"
@@ -13,7 +14,7 @@ help() ->
     "  deploy <dir> | deploy current | deploy rollback | deploy list | deploy prune <keep>\n"
     "  cell delete <class> <id> | cell gc --dry-run | version\n"
     "  kv get <ns> <key> | kv put <ns> <key> <value> | kv delete <ns> <key> | kv list <ns>\n"
-    "  queue push <q> <msg> | queue pull <q> | queue ack <q> <id> | queue nack <q> <id> | queue dlq <q>\n"
+    "  queue push <q> <msg> | queue pull <q> | queue ack <q> <id> <delivery_token> | queue nack <q> <id> <delivery_token> | queue dlq <q>\n"
     "  sql tables <db> | sql create-table <db> <table> | sql select <db> <table> | sql insert <db> <table> <json>\n"
     "  object put <bucket> <key> <text> | object get <bucket> <key> | object head <bucket> <key> | object list <bucket> | object delete <bucket> <key>\n"
     "  backup <file> | backup restore <file> <dir>\n".
@@ -42,6 +43,11 @@ parse(["kv", "delete", Ns, K]) -> {ok, {kv_delete, Ns, K}};
 parse(["kv", "list", Ns]) -> {ok, {kv_list, Ns}};
 parse(["queue", "push", Q, Msg]) -> {ok, {queue_push, Q, Msg}};
 parse(["queue", "pull", Q]) -> {ok, {queue_pull, Q}};
+parse(["queue", "ack", Q, Id, Token]) ->
+    parse_id({queue_ack, Q, list_to_binary(Token)}, Id);
+parse(["queue", "nack", Q, Id, Token]) ->
+    parse_id({queue_nack, Q, list_to_binary(Token)}, Id);
+%% Tokenless legacy form parses, then fails typed (not usage):
 parse(["queue", "ack", Q, Id]) -> parse_id({queue_ack, Q}, Id);
 parse(["queue", "nack", Q, Id]) -> parse_id({queue_nack, Q}, Id);
 parse(["queue", "dlq", Q]) -> {ok, {queue_dlq, Q}};
@@ -96,10 +102,15 @@ dispatch({queue_pull, Q}) ->
     ensure_queue(),
     case nestd_queue:pull(Q) of
         empty -> {ok, empty};
-        {ok, Id, Body} -> {ok, {Id, Body}}
+        {ok, Id, Body, Token} -> {ok, {Id, Body, Token}};
+        {error, _} = E -> E
     end;
-dispatch({queue_ack, Q, Id}) -> ensure_queue(), wrap_ok(nestd_queue:ack(Q, Id));
-dispatch({queue_nack, Q, Id}) -> ensure_queue(), wrap_ok(nestd_queue:nack(Q, Id));
+dispatch({queue_ack, Q, Token, Id}) ->
+    ensure_queue(), wrap_ok(nestd_queue:ack(Q, Id, Token));
+dispatch({queue_nack, Q, Token, Id}) ->
+    ensure_queue(), wrap_ok(nestd_queue:nack(Q, Id, Token));
+dispatch({queue_ack, _Q, _Id}) -> {error, delivery_token_required};
+dispatch({queue_nack, _Q, _Id}) -> {error, delivery_token_required};
 dispatch({queue_dlq, Q}) -> ensure_queue(), {ok, nestd_queue:dlq(Q)};
 dispatch({sql_tables, Db}) -> {ok, nestd_sql:tables(Db)};
 dispatch({sql_create_table, Db, T}) -> wrap(nestd_sql:create_table(Db, T));
@@ -144,8 +155,10 @@ ensure_queue() ->
 %% Args are strings, same as CLI argv. Returns {ok, OutputBinary}
 %% | {error, ReasonBinary}. Runs inside the daemon: no app start,
 %% no VM boot per command (v1.2.0 daemon-client mode).
-operator_dispatch(Args) ->
-    case operator_path_allowed(Args) of
+%% /1 = unknown caller: least privilege (path-restricted).
+operator_dispatch(Args) -> operator_dispatch(Args, operator).
+operator_dispatch(Args, Role) ->
+    case operator_path_allowed(Args, Role) of
         ok -> operator_dispatch_allowed(Args);
         {error, _} = E ->
             {error, iolist_to_binary(io_lib:format("~p", [E]))}
@@ -156,7 +169,10 @@ operator_dispatch(Args) ->
 %% data-credential holder cannot read/write arbitrary paths.
 %% With NESTD_DATA_TOKEN set, operator is a distinct credential
 %% and paths are unrestricted.
-operator_path_allowed(Args) ->
+%% Admin (incl. legacy operator-secret HMAC) is unrestricted;
+%% lesser roles keep the store-dir restriction in fallback mode.
+operator_path_allowed(_Args, admin) -> ok;
+operator_path_allowed(Args, _Role) ->
     case nestd_auth:data_token() of
         none ->
             Paths = case Args of
@@ -442,19 +458,17 @@ http_cli(Method, Path, Body) ->
             halt(1)
     end.
 data_bearer() ->
-    case os:getenv("NESTD_DATA_TOKEN") of
-        false ->
-            case os:getenv("NESTD_OPERATOR_SECRET") of
-                false ->
-                    Dir = os:getenv("NESTD_STORE_DIR", "data"),
-                    case file:read_file(
-                           filename:join(Dir, "operator.secret")) of
-                        {ok, Bin} -> string:trim(binary_to_list(Bin));
-                        _ -> none
-                    end;
-                S -> S
-            end;
-        T -> T
+    Envs = ["NESTD_DATA_TOKEN", "NESTD_ADMIN_TOKEN",
+            "NESTD_OPERATOR_TOKEN", "NESTD_OPERATOR_SECRET"],
+    case [V || E <- Envs, (V = os:getenv(E)) =/= false] of
+        [T | _] -> T;
+        [] ->
+            Dir = os:getenv("NESTD_STORE_DIR", "data"),
+            case file:read_file(
+                   filename:join(Dir, "operator.secret")) of
+                {ok, Bin} -> string:trim(binary_to_list(Bin));
+                _ -> none
+            end
     end.
 
 version() ->

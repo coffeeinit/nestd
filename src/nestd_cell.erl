@@ -164,9 +164,10 @@ normalize(_) -> #{count => 0, messages => [], inbox => [],
                   activations => 0}.
 
 handle_event({call, From}, {message, Msg}, resident, D = #{state := S}) ->
+    Cap = application:get_env(nestd, cell_history_cap, 1000),
     S2 = S#{count := maps:get(count, S) + 1,
-            messages := maps:get(messages, S) ++ [Msg],
-            inbox := maps:get(inbox, S) ++ [Msg]},
+            messages := cap_list(maps:get(messages, S) ++ [Msg], Cap),
+            inbox := cap_list(maps:get(inbox, S) ++ [Msg], Cap)},
     D2 = D#{state := S2}, persist(D2),
     catch nestd_telemetry:inc(cell_messages),
     {keep_state, D2, [{reply, From, {ok, S2}},
@@ -184,7 +185,8 @@ handle_event(cast, {set_alarm, Ms}, resident, D) ->
 handle_event(cast, shed, resident, D) ->
     persist(D), {stop, normal};
 handle_event(info, alarm_fire, resident, D = #{state := S}) ->
-    S2 = S#{messages := maps:get(messages, S) ++ [<<"alarm">>]},
+    Cap = application:get_env(nestd, cell_history_cap, 1000),
+    S2 = S#{messages := cap_list(maps:get(messages, S) ++ [<<"alarm">>], Cap)},
     D2 = D#{state := S2}, persist(D2),
     {keep_state, D2, [{state_timeout, maps:get(idle, D), idle}]};
 handle_event(state_timeout, idle, resident, D) ->
@@ -222,6 +224,8 @@ persist(#{app := A, class := C, id := I, state := S}) ->
             nestd_store:put(key(A, C, I), S), ok
     end.
 
+cap_list(L, Cap) when length(L) =< Cap -> L;
+cap_list(L, Cap) -> lists:nthtail(length(L) - Cap, L).
 norm(B) when is_binary(B) -> binary_to_list(B);
 norm(A) when is_atom(A) -> atom_to_list(A);
 norm(L) when is_list(L) -> L.

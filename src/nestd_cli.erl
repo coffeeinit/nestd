@@ -79,7 +79,7 @@ dispatch(deploy_list) -> {ok, nestd_deploy:list_generations()};
 dispatch({deploy_prune, Keep}) -> nestd_deploy:prune(Keep);
 dispatch({cell_delete, C, I}) -> nestd_router:delete_cell(C, I);
 dispatch(cell_gc_dry_run) -> nestd_router:gc_dry_run();
-dispatch(version) -> {ok, "nestd 1.1.0"};
+dispatch(version) -> {ok, "nestd 1.2.0"};
 dispatch({kv_get, Ns, K}) ->
     case nestd_kv:get(Ns, K) of
         {ok, V} -> {ok, V};
@@ -140,14 +140,14 @@ ensure_queue() ->
 %% ---- operator dispatch (daemon side, POST /operator/cli) -------
 %% Args are strings, same as CLI argv. Returns {ok, OutputBinary}
 %% | {error, ReasonBinary}. Runs inside the daemon: no app start,
-%% no VM boot per command (v1.1.0 daemon-client mode).
+%% no VM boot per command (v1.2.0 daemon-client mode).
 operator_dispatch(Args) ->
     try operator_run(Args)
     catch C:R -> {error, iolist_to_binary(
                      io_lib:format("~p:~p", [C, R]))}
     end.
 
-operator_run(["version"]) -> {ok, <<"nestd 1.1.0">>};
+operator_run(["version"]) -> {ok, <<"nestd 1.2.0">>};
 operator_run(["help"]) -> {ok, list_to_binary(help())};
 operator_run(["diagnose"]) ->
     Key = "probe/local-" ++
@@ -156,7 +156,7 @@ operator_run(["diagnose"]) ->
     {ok, 1} = nestd_store:put_cas(Key, a, none),
     Cas = nestd_store:put_cas(Key, b, none),
     {ok, iolist_to_binary(io_lib:format(
-        "nestd 1.1.0 (daemon)~n"
+        "nestd 1.2.0 (daemon)~n"
         "local CAS probe: ~p (expect conflict)~n"
         "docker socket: ~s available: ~p~n"
         "features: ~p~n"
@@ -179,7 +179,7 @@ operator_run(["cell", "list"]) ->
     Resident = [[list_to_binary(C), list_to_binary(I)]
                 || {C, I} <- nestd_router:list_resident()],
     {ok, nestd_json:encode(#{status => <<"ok">>, service => <<"nestd">>,
-                             version => <<"1.1.0">>,
+                             version => <<"1.2.0">>,
                              resident => Resident})};
 operator_run(["cell", "inspect", Class, Id]) ->
     {ok, State} = nestd_router:get_state(Class, Id),
@@ -251,12 +251,23 @@ daemon_call(Sock, Args) ->
     end.
 
 operator_headers(Body) ->
-    case os:getenv("NESTD_OPERATOR_SECRET") of
+    SecretOpt = case os:getenv("NESTD_OPERATOR_SECRET") of
+        false ->
+            Dir = os:getenv("NESTD_STORE_DIR", "data"),
+            case file:read_file(filename:join(Dir, "operator.secret")) of
+                {ok, Bin} -> string:trim(binary_to_list(Bin));
+                _ -> false
+            end;
+        S -> S
+    end,
+    case SecretOpt of
         false -> "";
         Secret ->
             Ts = erlang:system_time(second),
-            Nonce = <<"cli-", (integer_to_binary(
-                        erlang:unique_integer([positive])))/binary>>,
+            Nonce = iolist_to_binary(
+                      ["cli-", integer_to_list(erlang:system_time(microsecond)),
+                       "-", os:getpid(), "-",
+                       integer_to_list(erlang:unique_integer([positive]))]),
             Sig = nestd_auth:sign(list_to_binary(Secret), <<"POST">>,
                                   <<"/operator/cli">>, Body, Ts, Nonce),
             ["x-nestd-ts: ", integer_to_binary(Ts), "\r\n",

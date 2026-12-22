@@ -611,14 +611,14 @@ fleet_fencing() ->
                  nestd_fleet:read_state_guarded(Class, Id)),
     {error, {unknown_epoch, 99, 1}} =
         nestd_fleet:write_state_guarded(Class, Id, 99, #{count => 99}),
-    %% Takeover: epoch 2. The stale epoch-1 writer is fenced and
-    %% its data is not visible to the new owner.
+    %% Takeover: epoch 2. Stale epoch-1 writer fenced; acked
+    %% epoch-1 state carries to new owner (v1.2.0), stale 666 not.
     {ok, _} = nestd_fleet:force_expire_cell(Class, Id),
     {ok, 2} = nestd_fleet:claim_cell(Class, Id, "nodeB"),
     ?assertEqual({error, {stale_epoch, 1, 2}},
                  nestd_fleet:write_state_guarded(
                    Class, Id, 1, #{count => 666})),
-    ?assertEqual(not_found,
+    ?assertEqual({ok, 2, #{count => 1}},
                  nestd_fleet:read_state_guarded(Class, Id)),
     {ok, Key2} = nestd_fleet:write_state_guarded(
                    Class, Id, 2, #{count => 2}),

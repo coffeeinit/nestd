@@ -364,11 +364,10 @@ read_state_guarded(Class, Id) ->
         not_found -> {error, no_owner};
         {error, _} = E -> E;
         {ok, #{epoch := Epoch}} ->
-            case s_get(state_key(Class, Id, Epoch)) of
-                {ok, _Ver, Data} -> {ok, Epoch, Data};
-                not_found -> not_found;
-                {error, _} = E -> E
-            end
+            %% v1.2.0: acked state carries across takeover -- if the
+            %% new epoch has written nothing yet, read the latest
+            %% earlier epoch state (stale writers stay fenced).
+            read_epoch_state(Class, Id, Epoch, Epoch)
     end.
 
 %% --- Output-gate proof over the installed backend -----------------
@@ -409,5 +408,13 @@ write_state_proven(Class, Id, Epoch, Data, Reply) ->
         {ok, _Key} ->
             nestd_gate:release_after_proven(
               Reply, gate_opts(Class, Id, Epoch, Data));
+        {error, _} = E -> E
+    end.
+
+read_epoch_state(_Class, _Id, _Current, 0) -> not_found;
+read_epoch_state(Class, Id, Current, Epoch) ->
+    case s_get(state_key(Class, Id, Epoch)) of
+        {ok, _Ver, Data} -> {ok, Current, Data};
+        not_found -> read_epoch_state(Class, Id, Current, Epoch - 1);
         {error, _} = E -> E
     end.

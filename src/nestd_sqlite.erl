@@ -6,7 +6,9 @@
 %% Typed {error, sqlite3_not_found} when binary absent.
 %% SQL is operator-trusted; never interpolate untrusted input.
 -module(nestd_sqlite).
--export([available/0, exec_batch/2, query/2]).
+-export([available/0, exec_batch/2, query/2, pool_size/0]).
+%% v1.2.0: pool of N persistent sqlite3 ports per Db (WAL parallel readers).
+pool_size() -> application:get_env(nestd, sqlite_pool_size, 4).
 
 -define(POOL, nestd_sqlite_pool).
 -define(MARKER, "__nestd_end_9f3b__").
@@ -43,26 +45,28 @@ pool_table() ->
 
 pooled(DbFile, Exe, Sql) ->
     pool_table(),
-    Pid = case ets:lookup(?POOL, DbFile) of
-              [{DbFile, P}] ->
+    Slot = erlang:phash2(self(), pool_size()),
+    Key = {DbFile, Slot},
+    Pid = case ets:lookup(?POOL, Key) of
+              [{Key, P}] ->
                   case is_process_alive(P) of
                       true -> P;
-                      false -> start_pool(DbFile, Exe)
+                      false -> start_pool(Key, DbFile, Exe)
                   end;
-              [] -> start_pool(DbFile, Exe)
+              [] -> start_pool(Key, DbFile, Exe)
           end,
     Ref = make_ref(),
     Pid ! {self(), Ref, Sql},
     receive
         {Ref, Result} -> Result
     after 10000 ->
-        exit(Pid, kill), ets:delete(?POOL, DbFile), {error, timeout}
+        exit(Pid, kill), ets:delete(?POOL, {DbFile, Slot}), {error, timeout}
     end.
 
-start_pool(DbFile, Exe) ->
+start_pool(Key, DbFile, Exe) ->
     Parent = self(),
     Pid = spawn(fun() -> pool_init(Parent, DbFile, Exe) end),
-    receive {Pid, ready} -> ets:insert(?POOL, {DbFile, Pid}), Pid
+    receive {Pid, ready} -> ets:insert(?POOL, {Key, Pid}), Pid
     after 5000 -> exit(Pid, kill), spawn(fun() -> ok end)
     end.
 

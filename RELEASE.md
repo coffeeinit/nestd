@@ -1,4 +1,4 @@
-# nestd 1.1.0 — scope closed
+# nestd 1.2.0 — scope closed
 
 Locked scope: Ubuntu only, Docker only (Engine API socket,
 Podman compat socket same API), app name nestd, cell/fleet/daemon

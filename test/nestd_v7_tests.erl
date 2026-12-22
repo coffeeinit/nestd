@@ -11,6 +11,7 @@ run() ->
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent,true}]),
     application:set_env(nestd, http_port, 18901, [{persistent,true}]),
+    application:set_env(nestd, data_auth, false, [{persistent,true}]),
     application:set_env(nestd, ws_port, 18902, [{persistent,true}]),
     application:set_env(nestd, max_body_bytes, 64, [{persistent,true}]),
     _ = application:stop(nestd),
@@ -39,7 +40,7 @@ get(Path) ->
 
 health_alias_node() ->
     {200, B} = get("/.well-known/nestd/health"),
-    ?assert(binary:match(B, <<"1.1.0">>) =/= nomatch),
+    ?assert(binary:match(B, <<"1.2.0">>) =/= nomatch),
     ?assert(binary:match(B, <<"node">>) =/= nomatch), ok.
 
 body_limit_413() ->
@@ -78,4 +79,4 @@ cli_final() ->
                  nestd_cli:parse(["cell","gc","--dry-run"])), ok.
 
 version_final() ->
-    ?assertEqual({ok, "nestd 1.1.0"}, nestd_cli:dispatch(version)), ok.
+    ?assertEqual({ok, "nestd 1.2.0"}, nestd_cli:dispatch(version)), ok.

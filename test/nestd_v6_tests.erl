@@ -13,6 +13,7 @@ run() ->
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent,true}]),
     application:set_env(nestd, http_port, 18801, [{persistent,true}]),
+    application:set_env(nestd, data_auth, false, [{persistent,true}]),
     application:set_env(nestd, ws_port, 18802, [{persistent,true}]),
     application:set_env(nestd, idle_ms, 60000, [{persistent,true}]),
     application:unset_env(nestd, features),
@@ -219,7 +220,7 @@ telemetry_observer_metrics() ->
     ?assert(binary:match(Bin, <<"process_count">>) =/= nomatch),
     {ok, {{_, 200, _}, _, Health}} =
         httpc:request("http://127.0.0.1:18801/health"),
-    ?assert(binary:match(iolist_to_binary(Health), <<"1.1.0">>) =/= nomatch).
+    ?assert(binary:match(iolist_to_binary(Health), <<"1.2.0">>) =/= nomatch).
 
 gen_statem_gates_deep() ->
     {ok, Pid} = nestd_cell:start_link("agent", "gate1"),

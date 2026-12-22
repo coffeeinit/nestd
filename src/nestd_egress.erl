@@ -9,8 +9,11 @@ allowed(Host,Port,Allow) ->
     case private(Host) of true -> {error,private_range_denied};
     false -> case lists:member({Host,Port},Allow) of
         true -> ok; false -> {error,not_allowlisted} end end.
-private(H) -> lists:any(fun(P)->lists:prefix(P,H) end,
-    ["10.","192.168.","169.254.","127.","0.","::1","localhost"]) orelse
+private(H) -> lists:any(fun(P)->lists:prefix(P,string:lowercase(H)) end,
+    ["10.","192.168.","169.254.","127.","0.","::1","localhost",
+     "fe80:","fc","fd","metadata.","100.100."]) orelse
+    lists:suffix(".local", string:lowercase(H)) orelse
+    lists:suffix(".internal", string:lowercase(H)) orelse
     case string:split(H,".",all) of ["172",B|_] ->
         case catch list_to_integer(B) of N when N>=16,N=<31 -> true; _->false end;
     _ -> false end.

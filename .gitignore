@@ -2,3 +2,4 @@ ebin/
 data/
 *.tar.tmp
 *.restore.tmp
+.env

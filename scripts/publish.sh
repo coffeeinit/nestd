@@ -57,7 +57,7 @@ echo "repo=$REPO visibility=$VIS tag=$TAG dry_run=$DRY"
 
 # --- git init / commit ------------------------------------------
 [ -d .git ] || run git init -b main
-# Detached HEAD guard (v1.1.0): bundle checkouts land detached;
+# Detached HEAD guard (v1.2.0): bundle checkouts land detached;
 # committing there loses the commit from main. Force onto main.
 if [ -d .git ]; then
   BRANCH="$(git symbolic-ref --short -q HEAD || echo DETACHED)"

@@ -4,6 +4,7 @@
 -module(nestd_router).
 -behaviour(gen_server).
 -export([start_link/0, send/3, send/4, get_state/2, get_state/3,
+         peek_state/2,
          list_resident/0, set_alarm/3, shed/2, shed/3, shed_idle/1,
          delete_cell/2, delete_cell/3, gc_dry_run/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
@@ -48,6 +49,17 @@ reg_table() ->
                                {read_concurrency, true}])
             catch error:badarg -> ?REG end;
         _ -> ?REG
+    end.
+%% State without activating: resident or persisted only.
+peek_state(Class, Id) ->
+    case lookup({"default", Class, Id}) of
+        {ok, Pid} -> nestd_cell:get_state(Pid);
+        none ->
+            Key = "cells/" ++ Class ++ "/" ++ Id ++ "/state",
+            case nestd_store:get(Key) of
+                {ok, _V, S} -> {ok, S};
+                not_found -> not_found
+            end
     end.
 set_alarm(Class, Id, Ms) -> gen_server:call(?MODULE, {set_alarm, Class, Id, Ms}).
 list_resident() -> gen_server:call(?MODULE, list).

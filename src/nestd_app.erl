@@ -45,6 +45,12 @@ apply_env_config() ->
     env_int("NESTD_HTTP_PORT", http_port),
     env_int("NESTD_WS_PORT", ws_port),
     env_str("NESTD_STORE_DIR", store_dir),
+    set_str(Cfg, "operator_secret", operator_secret),
+    case os:getenv("NESTD_OPERATOR_SECRET") of
+        false -> ok;
+        Secret -> application:set_env(nestd, operator_secret,
+                                      list_to_binary(Secret))
+    end,
     case os:getenv("NESTD_STORE_BACKEND") of
         "bucket" ->
             EnvBucketCfg = #{endpoint => os:getenv("NESTD_BUCKET_ENDPOINT", ""),

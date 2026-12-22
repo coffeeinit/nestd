@@ -63,11 +63,22 @@ get_binary(Key) ->
     end.
 delete(Key) -> file:delete(path(Key)), ok.
 
+%% Recursive walk, no wildcard interpretation: keys containing
+%% *, ?, [ ] list/delete correctly (bug 4).
 list(Prefix) ->
     Base = path(Prefix),
-    Files = filelib:wildcard(filename:join(Base, "**"), []),
-    [string:prefix(F, dir() ++ "/") || F <- Files, filelib:is_regular(F),
+    Files = walk(Base),
+    [string:prefix(F, dir() ++ "/") || F <- Files,
                                        string:prefix(F, dir() ++ "/") =/= nomatch].
+walk(Base) ->
+    case file:list_dir(Base) of
+        {ok, Names} ->
+            lists:append([begin P = filename:join(Base, N),
+                                case filelib:is_dir(P) of
+                                    true -> walk(P);
+                                    false -> [P] end end || N <- Names]);
+        _ -> case filelib:is_regular(Base) of true -> [Base]; false -> [] end
+    end.
 
 read(Key) ->
     case file:read_file(path(Key)) of

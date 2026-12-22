@@ -17,6 +17,7 @@ port() ->
 
 init([]) ->
     {ok, Listen} = gen_tcp:listen(port(), [binary, {active, false},
+                                           {ip, nestd_http:bind_ip()},
                                            {reuseaddr, true}, {packet, raw}]),
     spawn_link(fun() -> accept(Listen) end),
     {ok, Listen}.
@@ -26,7 +27,12 @@ handle_info(_, S) -> {noreply, S}.
 
 accept(Listen) ->
     case gen_tcp:accept(Listen) of
-        {ok, Sock} -> spawn(fun() -> conn(Sock) end), accept(Listen);
+        {ok, Sock} ->
+            case (catch nestd_ratelimit:allow(ws_conn, 2000, 1000)) of
+                {error, {rate_limited, _}} -> gen_tcp:close(Sock);
+                _ -> spawn(fun() -> conn(Sock) end)
+            end,
+            accept(Listen);
         {error, _} -> ok
     end.
 
@@ -52,6 +58,7 @@ conn(Sock) ->
         _ -> gen_tcp:close(Sock)
     end.
 
+recv_head(_Sock, Acc) when byte_size(Acc) > 65536 -> {error, header_too_large};
 recv_head(Sock, Acc) ->
     case binary:split(Acc, <<"\r\n\r\n">>) of
         [Head, Rest] -> {ok, Head, Rest};
@@ -67,11 +74,42 @@ handshake(Head) ->
     Path = case binary:split(Req, <<" ">>, [global]) of
                [_, P, _] -> P; _ -> <<>> end,
     Key = header(<<"sec-websocket-key">>, Headers),
-    Segs = [S || S <- binary:split(Path, <<"/">>, [global]), S =/= <<>>],
-    case {Segs, Key} of
-        {[<<"ws">>, Class, Id], K} when K =/= none ->
+    [PathOnly | _] = binary:split(Path, <<"?">>),
+    Segs = [S || S <- binary:split(PathOnly, <<"/">>, [global]), S =/= <<>>],
+    case {Segs, Key, ws_authorized(Path, Headers) andalso
+                      origin_ok(Headers)} of
+        {[<<"ws">>, Class, Id], K, true} when K =/= none ->
             {ok, binary_to_list(Class), binary_to_list(Id), K};
         _ -> error
+    end.
+%% Origin check (bug 5): browser Origin must match Host or
+%% NESTD_WS_ORIGINS allowlist (comma list). No Origin = non-browser.
+origin_ok(Headers) ->
+    case header(<<"origin">>, Headers) of
+        none -> true;
+        Origin ->
+            Host = header(<<"host">>, Headers),
+            Allow = case os:getenv("NESTD_WS_ORIGINS") of
+                        false -> [];
+                        S -> [string:trim(X) || X <- string:split(S, ",", all)]
+                    end,
+            lists:member(binary_to_list(Origin), Allow) orelse
+            (Host =/= none andalso
+             (Origin =:= <<"http://", Host/binary>> orelse
+              Origin =:= <<"https://", Host/binary>>))
+    end.
+ws_authorized(Path, Headers) ->
+    case nestd_auth:data_auth_required() of
+        false -> true;
+        true ->
+            Secret = nestd_auth:secret(),
+            Token = case binary:split(Path, <<"token=">>) of
+                        [_, T] -> hd(binary:split(T, <<"&">>));
+                        _ -> none end,
+            Bearer = header(<<"authorization">>, Headers),
+            (Token =/= none andalso byte_size(Token) =:= byte_size(Secret)
+             andalso crypto:hash_equals(Token, Secret))
+            orelse Bearer =:= <<"Bearer ", Secret/binary>>
     end.
 
 header(Name, Headers) ->
@@ -150,6 +188,7 @@ decode_frame(<<FinOp, MaskLen, Rest/binary>>) ->
     Len0 = MaskLen band 16#7f,
     case frame_len(Len0, Rest) of
         incomplete -> incomplete;
+        {error, _} = E -> E;
         {Len, Rest1} ->
             MaskBytes = case Masked of 0 -> 0; _ -> 4 end,
             case Rest1 of
@@ -172,6 +211,7 @@ decode_frame2(<<FinOp, _MaskLen, _/binary>> = Bin) ->
 decode_frame2(_) -> incomplete.
 
 frame_len(Len, Rest) when Len < 126 -> {Len, Rest};
+frame_len(127, <<Len:64, _/binary>>) when Len > 16777216 -> {error, frame_too_large};
 frame_len(126, <<Len:16, Rest/binary>>) -> {Len, Rest};
 frame_len(127, <<Len:64, Rest/binary>>) -> {Len, Rest};
 frame_len(_, _) -> incomplete.

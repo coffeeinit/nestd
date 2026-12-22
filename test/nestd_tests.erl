@@ -9,6 +9,7 @@ setup() ->
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent, true}]),
     application:set_env(nestd, http_port, 18787, [{persistent, true}]),
+    application:set_env(nestd, data_auth, false, [{persistent,true}]),
     application:set_env(nestd, idle_ms, 500, [{persistent, true}]),
     {ok, _} = application:ensure_all_started(nestd),
     Dir.

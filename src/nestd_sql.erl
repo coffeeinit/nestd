@@ -13,7 +13,7 @@
 %% nestd_sqlite provides the real SQLite engine (persistent
 %% pooled port process) behind the same table concepts.
 -module(nestd_sql).
--export([create_table/2, insert/3, select/2, select/3, delete/3,
+-export([create_table/2, insert/3, insert_batch/3, select/2, select/3, delete/3,
          drop_table/2, tables/1, create_index/3, create_index/4,
          drop_index/3, indexes/1, transaction/2, transaction_ops/2,
          begin_tx/1, commit_tx/1, rollback_tx/1]).
@@ -208,6 +208,51 @@ insert_fast(Db, Table, Row) ->
                                        maps:get(Field, Row, undefined)}}
                 end
         end end).
+
+%% v1.2.0: one lock + one log append for N rows, validated first.
+insert_batch(Db, Table, Rows) when is_list(Rows) ->
+    case get({nestd_sql_tx, Db}) of
+        undefined ->
+            with_db_lock(Db, fun() ->
+                {Tables, Idx, Frames} = load_state(Db),
+                case maps:get(Table, Tables, none) of
+                    none -> {error, unknown_table};
+                    {Count, Rev} ->
+                        case batch_unique_ok(Idx, Table, Rows, Rev) of
+                            ok ->
+                                ok = append_log_batch(Db, Table, Rows),
+                                Rev2 = lists:foldl(fun(R, A) -> [R | A] end, Rev, Rows),
+                                Idx2 = lists:foldl(fun(R, A) -> index_add(A, Table, R) end, Idx, Rows),
+                                Tables2 = Tables#{Table := {Count + length(Rows), Rev2}},
+                                Frames2 = Frames + length(Rows),
+                                case Frames2 >= ?COMPACT_FRAMES of
+                                    true -> save_base(Db, Tables2, Idx2);
+                                    false -> ets:insert(?CACHE, {Db, Tables2, Idx2,
+                                                 fsize(log_path(Db)), fsize(base_path(Db)), Frames2})
+                                end,
+                                {ok, Count + length(Rows)};
+                            Field -> {error, {unique_violation, Field}}
+                        end
+                end end);
+        _ -> lists:foldl(fun(R, _) -> insert(Db, Table, R) end, ok, Rows)
+    end.
+batch_unique_ok(Idx, Table, Rows, Rev) ->
+    Unique = [F || {{T, F}, E} <- maps:to_list(Idx), T =:= Table,
+                   maps:get(unique, maps:get(opts, E, #{}), false)],
+    Bad = [F || F <- Unique,
+                begin Vals = [maps:get(F, R, undefined) || R <- Rows],
+                      Existing = [maps:get(F, R, undefined) || R <- Rev],
+                      length(Vals) =/= length(lists:usort(Vals)) orelse
+                      lists:any(fun(V) -> lists:member(V, Existing) end, Vals)
+                end],
+    case Bad of [] -> ok; [F | _] -> F end.
+append_log_batch(Db, Table, Rows) ->
+    Log = log_path(Db), ok = filelib:ensure_dir(Log),
+    Frames = iolist_to_binary(
+        [begin F = term_to_binary({insert, Table, R}),
+               <<(byte_size(F)):32, F/binary>> end || R <- Rows]),
+    {ok, Fd} = file:open(Log, [append, raw, binary]),
+    ok = file:write(Fd, Frames), ok = file:close(Fd).
 
 append_log(Db, Table, Row) ->
     Log = log_path(Db), ok = filelib:ensure_dir(Log),

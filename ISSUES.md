@@ -1,4 +1,7 @@
-# Upstream issues mapped (final audit, 2026-12-22)
+# Upstream celld issues mapped — NOT nestd bugs (final audit, 2026-12-22)
+
+These are **celld** GitHub issues reviewed for lessons; they are
+not open nestd defects. Each row states nestd behaviour/status.
 
 Source: denoland/celld GitHub issues page (archived repo; search
 index showed 105 open at last crawl). Only issues with numbers/

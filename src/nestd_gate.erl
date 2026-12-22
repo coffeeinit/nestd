@@ -22,6 +22,7 @@
 -behaviour(gen_server).
 -export([start_link/0, start_link/1, stop/1, submit/3, submit/4,
          submit_proven/3, submit_proven/4, pending/1,
+         submit_group/5, group_stats/1,
          release_after/2, release_after_proven/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
@@ -51,6 +52,15 @@ submit_proven(Gate, Waiter, Reply, Opts) ->
     end.
 
 pending(Gate) -> gen_server:call(Gate, pending).
+%% v1.2.0 group commit: replies sharing GroupKey (cell+epoch)
+%% coalesce WindowMs/64 max; ONE proof+ownership check (first
+%% Opts; group only replies that proof covers) releases batch.
+submit_group(Gate, GroupKey, Reply, Opts, WindowMs) ->
+    case validate_proven(Opts) of
+        ok -> gen_server:call(Gate, {submit_group, self(), GroupKey, Reply, Opts, WindowMs});
+        {error, _} = E -> E
+    end.
+group_stats(Gate) -> gen_server:call(Gate, group_stats).
 
 release_after(DurabilityFun, Reply) ->
     case legacy_result(DurabilityFun) of
@@ -115,41 +125,70 @@ check_ownership(Opts) ->
         Actual -> {error, {stale_epoch, Expected, Actual}}
     end.
 
-init([]) -> {ok, #{}}.
+init([]) -> {ok, #{pending => #{}, groups => #{},
+                   stats => #{batches => 0, replies => 0, proofs => 0}}}.
 
-handle_call({submit, Waiter, Reply, CheckFun}, _From, Pending) ->
-    Ref = make_ref(),
-    Gate = self(),
-    Worker = spawn(fun() ->
-                       Result = (catch CheckFun()),
-                       Gate ! {durability_done, Ref, Result}
-                   end),
+handle_call({submit, Waiter, Reply, CheckFun}, _From, S) ->
+    Ref = make_ref(), Gate = self(),
+    Worker = spawn(fun() -> Gate ! {durability_done, Ref, (catch CheckFun())} end),
     erlang:monitor(process, Worker),
-    {reply, {ok, Ref}, Pending#{Ref => {Waiter, Reply, Worker}}};
-handle_call(pending, _From, Pending) ->
-    {reply, maps:size(Pending), Pending}.
-
-handle_cast(_, Pending) -> {noreply, Pending}.
-
-handle_info({durability_done, Ref, Result}, Pending) ->
-    case maps:take(Ref, Pending) of
-        error -> {noreply, Pending};
-        {{Waiter, Reply, _Worker}, Pending2} ->
+    Pending = maps:get(pending, S),
+    {reply, {ok, Ref}, S#{pending := Pending#{Ref => {Waiter, Reply, Worker}}}};
+handle_call({submit_group, Waiter, Key, Reply, Opts, WindowMs}, _From, S) ->
+    Ref = make_ref(), Groups = maps:get(groups, S),
+    case maps:get(Key, Groups, none) of
+        none ->
+            erlang:send_after(max(0, WindowMs), self(), {flush_group, Key}),
+            G = #{opts => Opts, waiters => [{Ref, Waiter, Reply}]},
+            {reply, {ok, Ref}, S#{groups := Groups#{Key => G}}};
+        G ->
+            Waiters = [{Ref, Waiter, Reply} | maps:get(waiters, G)],
+            S2 = S#{groups := Groups#{Key := G#{waiters := Waiters}}},
+            case length(Waiters) >= 64 of
+                true -> self() ! {flush_group, Key}; false -> ok end,
+            {reply, {ok, Ref}, S2}
+    end;
+handle_call(pending, _From, S) ->
+    {reply, maps:size(maps:get(pending, S)) +
+            lists:sum([length(maps:get(waiters, G)) || G <- maps:values(maps:get(groups, S))]), S};
+handle_call(group_stats, _From, S) -> {reply, maps:get(stats, S), S}.
+handle_cast(_, S) -> {noreply, S}.
+handle_info({flush_group, Key}, S) ->
+    case maps:take(Key, maps:get(groups, S)) of
+        error -> {noreply, S};
+        {G, Groups2} ->
+            Gate = self(), Opts = maps:get(opts, G), Waiters = maps:get(waiters, G),
+            Worker = spawn(fun() -> Gate ! {group_done, Waiters, (catch proven_result(Opts))} end),
+            erlang:monitor(process, Worker),
+            St = maps:get(stats, S),
+            St2 = St#{batches := maps:get(batches, St) + 1,
+                      proofs := maps:get(proofs, St) + 1,
+                      replies := maps:get(replies, St) + length(Waiters)},
+            {noreply, S#{groups := Groups2, stats := St2}}
+    end;
+handle_info({group_done, Waiters, Result}, S) ->
+    [case Result of
+         ok -> W ! {gate_released, Ref, Reply};
+         {error, R} -> W ! {gate_failed, Ref, R};
+         {'EXIT', R} -> W ! {gate_failed, Ref, {durability_crashed, R}};
+         Other -> W ! {gate_failed, Ref, {bad_durability_result, Other}}
+     end || {Ref, W, Reply} <- Waiters],
+    {noreply, S};
+handle_info({durability_done, Ref, Result}, S) ->
+    case maps:take(Ref, maps:get(pending, S)) of
+        error -> {noreply, S};
+        {{Waiter, Reply, _W}, Pending2} ->
             case Result of
                 ok -> Waiter ! {gate_released, Ref, Reply};
-                {error, Reason} -> Waiter ! {gate_failed, Ref, Reason};
-                {'EXIT', Reason} ->
-                    Waiter ! {gate_failed, Ref, {durability_crashed, Reason}};
-                Other ->
-                    Waiter ! {gate_failed, Ref, {bad_durability_result, Other}}
+                {error, R} -> Waiter ! {gate_failed, Ref, R};
+                {'EXIT', R} -> Waiter ! {gate_failed, Ref, {durability_crashed, R}};
+                Other -> Waiter ! {gate_failed, Ref, {bad_durability_result, Other}}
             end,
-            {noreply, Pending2}
+            {noreply, S#{pending := Pending2}}
     end;
-handle_info({'DOWN', _M, process, Worker, Reason}, Pending) ->
-    %% Worker died without reporting (killed): fail, never release.
-    Failed = [{Ref, Waiter} || {Ref, {Waiter, _R, W}} <- maps:to_list(Pending),
-                               W =:= Worker],
-    [Waiter ! {gate_failed, Ref, {durability_crashed, Reason}}
-     || {Ref, Waiter} <- Failed],
-    {noreply, maps:without([Ref || {Ref, _} <- Failed], Pending)};
-handle_info(_, Pending) -> {noreply, Pending}.
+handle_info({'DOWN', _M, process, Worker, Reason}, S) ->
+    Pending = maps:get(pending, S),
+    Failed = [{Ref, W} || {Ref, {W, _R, Wk}} <- maps:to_list(Pending), Wk =:= Worker],
+    [W ! {gate_failed, Ref, {durability_crashed, Reason}} || {Ref, W} <- Failed],
+    {noreply, S#{pending := maps:without([R || {R, _} <- Failed], Pending)}};
+handle_info(_, S) -> {noreply, S}.

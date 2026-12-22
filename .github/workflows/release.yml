@@ -1,6 +1,6 @@
 name: release
 
-# Tag push (v1.1.0) -> test -> escript -> zip + sha256 -> GitHub Release.
+# Tag push (v1.2.0) -> test -> escript -> zip + sha256 -> GitHub Release.
 # Ubuntu only, OTP 25 (locked scope, parity p86).
 
 on:

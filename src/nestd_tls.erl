@@ -60,7 +60,7 @@ handle_conn(Sock) ->
 
 route(<<"GET">>, <<"/health">>) ->
     {200, nestd_json:encode(#{status => <<"ok">>, service => <<"nestd">>,
-                                 version => <<"1.1.0">>, tls => true})};
+                                 version => <<"1.2.0">>, tls => true})};
 route(<<"GET">>, <<"/metrics">>) ->
     Snap = case catch nestd_telemetry:snapshot() of
                M when is_map(M) -> M;

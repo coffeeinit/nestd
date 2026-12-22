@@ -54,6 +54,8 @@ report(T0) ->
     KvFast = collect3(fun(_) -> kv_fast_ops() end),
     KvFlush = collect3(fun(_) -> kv_fast_flush() end),
     Sql = collect3(fun(_) -> sql_ops() end),
+    SqlBatch = collect3(fun(_) -> sql_batch_ops() end),
+    Gate = collect3(fun(_) -> gate_group() end),
     Ws = collect3(fun(_) -> ws_echo() end),
     Snap = collect3(fun(_) -> snapshot() end),
     Ltx = collect3(fun(_) -> ltx_encode() end),
@@ -135,6 +137,16 @@ report(T0) ->
     row("SQL insert+select (generic table API, 200/run)",
         "not published", ops_runs(median(Sql), Sql, "insert+select/s"),
         "not-comparable", "not-comparable"),
+    row("SQL insert_batch+select (500 rows/batch, v1.2.0)",
+        "not published", ops_runs(median(SqlBatch), SqlBatch, "rows/s"),
+        "not-comparable", "not-comparable"),
+    row("Output gate group commit (100 replies, 5ms proof, v1.2.0)",
+        "bucket ack ~600 ms, fleet ~25 ms",
+        io_lib:format("~p proofs/100 replies, ~.1f ms wall (runs ~s)",
+                      [maps:get(proofs, hd(Gate)), median([maps:get(ms, G) || G <- Gate]),
+                       runs_str([round(maps:get(ms, G)) || G <- Gate])]),
+        "proof coalesced per cell+epoch; local proof fun, not bucket",
+        "not-comparable"),
     row("WS echo roundtrip (1 conn, masked frames, state JSON reply)",
         "not published", ops_runs(median(Ws), Ws, "echo/s"),
         "not-comparable", "not-comparable"),
@@ -164,7 +176,7 @@ report(T0) ->
     row("Docker backend start/exec", "not published", "real alpine start 299 ms via compat socket; verify-docker.sh", "not-comparable", "real"),
     row("Fleet (multi-node cells + WS, node loss)",
         "10 nodes, 10k cells, 20k WS, 11 s tail after 2-node loss",
-        "not measured here (single node, no bucket)",
+        "scripts/fleet-soak.sh: 3 nodes, 10k cells, WS, kill owner (see SOAK.md)",
         "not-comparable", "not-comparable"),
 
     io:format("~n## Before/after optimisation (queue + KV)~n~n"
@@ -517,3 +529,31 @@ s3_sign() ->
         [nestd_s3:sign(Opts) || _ <- lists:seq(1, N)]
     end),
     N / (T / 1000000).
+
+sql_batch_ops() ->
+    Db = "benchbatch" ++ integer_to_list(erlang:unique_integer([positive])),
+    ok = nestd_sql:create_table(Db, "t"),
+    Rows = [#{id => I} || I <- lists:seq(1, 500)],
+    T0 = erlang:monotonic_time(microsecond),
+    {ok, 500} = nestd_sql:insert_batch(Db, "t", Rows),
+    {ok, All} = nestd_sql:select(Db, "t"),
+    500 = length(All),
+    500 * 1000000 / max(1, erlang:monotonic_time(microsecond) - T0).
+
+gate_group() ->
+    {ok, Gate} = nestd_gate:start_link(),
+    Counter = counters:new(1, []),
+    Opts = #{proof => fun() -> counters:add(Counter, 1, 1),
+                               timer:sleep(5), ok end,
+             epoch => 1, ownership => fun() -> {ok, 1} end},
+    Parent = self(), T0 = erlang:monotonic_time(microsecond),
+    [spawn(fun() ->
+               {ok, Ref} = nestd_gate:submit_group(Gate, {cell, g, 1}, I, Opts, 2),
+               receive {gate_released, Ref, I} -> Parent ! done
+               after 10000 -> Parent ! timeout end
+           end) || I <- lists:seq(1, 100)],
+    [receive done -> ok after 15000 -> error(gate_bench_timeout) end
+     || _ <- lists:seq(1, 100)],
+    Ms = (erlang:monotonic_time(microsecond) - T0) / 1000,
+    ok = nestd_gate:stop(Gate),
+    #{proofs => counters:get(Counter, 1), ms => Ms}.

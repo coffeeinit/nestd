@@ -18,7 +18,7 @@
 #   # bucket auto-created on first admin upload
 #   NESTD_S3_ENDPOINT=http://127.0.0.1:8333 NESTD_S3_BUCKET=nestd \
 #   AWS_ACCESS_KEY_ID=nestd \
-#   AWS_SECRET_ACCESS_KEY=nestd-secret-change-me \
+#   AWS_SECRET_ACCESS_KEY=<bucket-secret> \
 #     sh scripts/verify-bucket.sh
 #
 # LocalStack:

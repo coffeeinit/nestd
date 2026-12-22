@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.0 (2026-12-22) — engine only
+
+- Fleet soak script, group-commit output gate, thin CLI default,
+  SQL batch + sqlite pool, operator auth default-on, fuzz hardening.
+
 ## 1.1.0 (2026-12-22) — benchmark-driven optimisation
 
 - CLI daemon-client mode: commands run inside the running daemon

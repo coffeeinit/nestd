@@ -1,4 +1,4 @@
-%% v1.1.0 optimisation: operator dispatch, SQL append-log/cache,
+%% v1.2.0 optimisation: operator dispatch, SQL append-log/cache,
 %% parallel snapshot, CAS exclusive create, sqlite pool, WS unmask.
 -module(nestd_v8_tests).
 -compile(export_all).
@@ -11,6 +11,7 @@ run() ->
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent,true}]),
     application:set_env(nestd, http_port, 18911, [{persistent,true}]),
+    application:set_env(nestd, data_auth, false, [{persistent,true}]),
     application:set_env(nestd, ws_port, 18912, [{persistent,true}]),
     application:unset_env(nestd, operator_secret),
     _ = application:stop(nestd),
@@ -27,12 +28,12 @@ run() ->
     {ok, _} = application:ensure_all_started(nestd),
     {ok, _} = application:ensure_all_started(inets),
     Tests = [operator_cli, sql_append_cache, snap_parallel,
-             cas_exclusive, sqlite_pool, ws_unmask, version_110],
+             cas_exclusive, sqlite_pool, ws_unmask, version_120],
     [begin io:format("v8 ~p~n", [T]), ok = ?MODULE:T() end || T <- Tests],
     io:format("v8: ~p tests pass~n", [length(Tests)]), ok.
 
 operator_cli() ->
-    {ok, <<"nestd 1.1.0">>} = nestd_cli:operator_dispatch(["version"]),
+    {ok, <<"nestd 1.2.0">>} = nestd_cli:operator_dispatch(["version"]),
     {ok, _} = nestd_cli:operator_dispatch(["kv","put","opns","k","v1"]),
     {ok, <<"v1">>} = nestd_cli:operator_dispatch(["kv","get","opns","k"]),
     {ok, CellOut} = nestd_cli:operator_dispatch(
@@ -43,10 +44,16 @@ operator_cli() ->
     {error, _} = nestd_cli:operator_dispatch(["kv","get","opns","nope"]),
     %% HTTP operator endpoint end-to-end
     Body = nestd_json:encode(#{args => [<<"version">>]}),
+    Secret = nestd_auth:secret(),
+    Ts = erlang:system_time(second), Nonce = <<"v8-nonce-1">>,
+    Sig = nestd_auth:sign(Secret, <<"POST">>, <<"/operator/cli">>, Body, Ts, Nonce),
+    Hdrs = [{"x-nestd-ts", integer_to_list(Ts)},
+            {"x-nestd-nonce", binary_to_list(Nonce)},
+            {"x-nestd-signature", binary_to_list(Sig)}],
     {ok, {{_, 200, _}, _, Resp}} = httpc:request(
-        post, {"http://127.0.0.1:18911/operator/cli", [],
+        post, {"http://127.0.0.1:18911/operator/cli", Hdrs,
                "application/json", Body}, [], []),
-    ?assert(binary:match(list_to_binary(Resp), <<"nestd 1.1.0">>) =/= nomatch),
+    ?assert(binary:match(list_to_binary(Resp), <<"nestd 1.2.0">>) =/= nomatch),
     ok.
 
 sql_append_cache() ->
@@ -109,5 +116,5 @@ ws_unmask() ->
     {ok, 1, Payload, <<>>} = nestd_ws:decode_frame(Frame),
     ok.
 
-version_110() ->
-    ?assertEqual({ok, "nestd 1.1.0"}, nestd_cli:dispatch(version)), ok.
+version_120() ->
+    ?assertEqual({ok, "nestd 1.2.0"}, nestd_cli:dispatch(version)), ok.

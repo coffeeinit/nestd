@@ -12,6 +12,7 @@ setup() ->
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent, true}]),
     application:set_env(nestd, http_port, 18788, [{persistent, true}]),
+    application:set_env(nestd, data_auth, false, [{persistent,true}]),
     application:set_env(nestd, ws_port, 18789, [{persistent, true}]),
     application:set_env(nestd, idle_ms, 60000, [{persistent, true}]),
     application:set_env(nestd, lease_ttl_ms, 300, [{persistent, true}]),
@@ -268,7 +269,7 @@ container_firewall() ->
 http_v2_routes() ->
     {ok, {{_, 200, _}, _, Health}} =
         httpc:request("http://127.0.0.1:18788/health"),
-    ?assert(binary:match(iolist_to_binary(Health), <<"1.1.0">>) =/= nomatch),
+    ?assert(binary:match(iolist_to_binary(Health), <<"1.2.0">>) =/= nomatch),
     {ok, {{_, 200, _}, _, Asset}} =
         httpc:request("http://127.0.0.1:18788/assets/index.html"),
     ?assert(binary:match(iolist_to_binary(Asset), <<"hi">>) =/= nomatch),

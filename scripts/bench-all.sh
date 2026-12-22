@@ -84,10 +84,10 @@ bench_cmd "version"       "$RUNS" cli version
 bench_cmd "diagnose (daemon)" "$RUNS" cli_daemon diagnose
 bench_cmd "alarms (daemon)" "$RUNS" cli_daemon alarms
 bench_cmd "http health"   "$RUNS" curl -sf -m 5 "http://127.0.0.1:$PORT/health"
-bench_cmd "http metrics"  "$RUNS" curl -sf -m 5 "http://127.0.0.1:$PORT/metrics"
-bench_cmd "http cell message" "$RUNS" curl -sf -m 5 -X POST \
+bench_cmd "http metrics"  "$RUNS" curl -sf -m 5 -H "Authorization: Bearer $(cat "$NESTD_STORE_DIR/operator.secret")" "http://127.0.0.1:$PORT/metrics"
+bench_cmd "http cell message" "$RUNS" curl -sf -m 5 -H "Authorization: Bearer $(cat "$NESTD_STORE_DIR/operator.secret")" -X POST \
   "http://127.0.0.1:$PORT/cell/agent/bench/message" -d '{"message":"hi"}'
-bench_cmd "http cell state" "$RUNS" curl -sf -m 5 \
+bench_cmd "http cell state" "$RUNS" curl -sf -m 5 -H "Authorization: Bearer $(cat "$NESTD_STORE_DIR/operator.secret")" \
   "http://127.0.0.1:$PORT/cell/agent/bench/state"
 bench_cmd "cell send"     "$RUNS" cli_daemon cell send agent bench hello
 bench_cmd "cell list"     "$RUNS" cli_daemon cell list

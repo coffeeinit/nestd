@@ -16,6 +16,15 @@ if [ -z "$COMPOSE" ]; then
   echo "Ubuntu install: sudo apt-get install -y docker.io docker-compose-v2 erlang"
   exit 2
 fi
+# Fail-closed secrets: generate .env once (0600), reuse after.
+if [ ! -f .env ]; then
+  umask 077
+  printf 'NESTD_OPERATOR_SECRET=%s\nNESTD_BUCKET_SECRET=%s\n' \
+    "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
+  echo "generated .env with random secrets (0600)"
+fi
+set -a; . ./.env; set +a
+AUTH="Authorization: Bearer $NESTD_OPERATOR_SECRET"
 echo "== compose up ($COMPOSE $PROFILE) =="
 # shellcheck disable=SC2086
 $COMPOSE $PROFILE up --build -d || exit 1
@@ -27,17 +36,17 @@ until curl -fsS http://127.0.0.1:8787/health; do
 done
 echo
 echo "== metrics (observer) =="
-curl -fsS http://127.0.0.1:8787/metrics | head -c 600; echo
+curl -fsS -H "$AUTH" http://127.0.0.1:8787/metrics | head -c 600; echo
 echo "== cell message/state =="
-curl -fsS -X POST http://127.0.0.1:8787/cell/agent/one/message -d '{"message":"hi"}'; echo
-curl -fsS http://127.0.0.1:8787/cell/agent/one/state; echo
+curl -fsS -H "$AUTH" -X POST http://127.0.0.1:8787/cell/agent/one/message -d '{"message":"hi"}'; echo
+curl -fsS -H "$AUTH" http://127.0.0.1:8787/cell/agent/one/state; echo
 echo "== diagnose (local CAS + docker + features) =="
 ./bin/nestd diagnose || make escript >/dev/null && ./bin/nestd diagnose
 echo "== bucket CAS (SeaweedFS :8333) =="
 if command -v aws >/dev/null 2>&1; then
   NESTD_S3_ENDPOINT=http://127.0.0.1:8333 NESTD_S3_BUCKET="${NESTD_BUCKET:-nestd}" \
   AWS_ACCESS_KEY_ID="${NESTD_BUCKET_ACCESS:-nestd}" \
-  AWS_SECRET_ACCESS_KEY="${NESTD_BUCKET_SECRET:-nestd-secret-change-me}" \
+  AWS_SECRET_ACCESS_KEY="$NESTD_BUCKET_SECRET" \
     sh scripts/verify-bucket.sh || echo "FAIL bucket CAS (see above)"
 else
   echo "SKIP bucket CAS verify (aws cli not installed; nestd diagnose in container covers it)"

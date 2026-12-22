@@ -79,7 +79,7 @@ fi
 
 echo "== CLI: basics =="
 run_case "help"           "usage: nestd" cli help
-run_case "version"        "nestd 1.0.0"  cli version
+run_case "version"        "nestd 1.1.0"  cli version
 run_case "diagnose"       "docker socket" cli diagnose
 run_case "alarms"         ""             cli alarms
 
@@ -142,6 +142,25 @@ echo "== CLI: backup =="
 run_case "backup"         "files" cli backup "$TMP/backup.snap"
 run_case "backup restore" "files" cli backup restore "$TMP/backup.snap" "$TMP/restored"
 run_case "backup files on disk" "" test -n "$(find "$TMP/restored" -type f -print -quit 2>/dev/null)"
+
+echo "== CLI: daemon-client mode (operator API, no app start) =="
+run_case "daemon version"    "nestd 1.1.0" cli_daemon version
+run_case "daemon diagnose"   "docker socket" cli_daemon diagnose
+run_case "daemon alarms"     ""            cli_daemon alarms
+run_case "daemon kv put"     ""            cli_daemon kv put dns dkey dvalue
+run_case "daemon kv get"     "dvalue"      cli_daemon kv get dns dkey
+run_case "daemon kv list"    "dkey"        cli_daemon kv list dns
+run_case "daemon queue push" ""            cli_daemon queue push dq hello-daemon
+run_case "daemon queue pull" "hello-daemon" cli_daemon queue pull dq
+run_case "daemon sql create" ""            cli_daemon sql create-table db2 users
+run_case "daemon sql insert" ""            cli_daemon sql insert db2 users '{"name":"daemon"}'
+run_case "daemon sql select" "daemon"      cli_daemon sql select db2 users
+run_case "daemon object put" ""            cli_daemon object put dbkt k1 daemon-object
+run_case "daemon object get" "daemon-object" cli_daemon object get dbkt k1
+run_case "daemon deploy current" "generation" cli_daemon deploy current
+run_case "daemon logs"       ""            cli_daemon logs agent one
+run_case "fast kv get"       "dvalue"      env NESTD_HTTP_PORT=$PORT bash scripts/nestd-fast.sh kv get dns dkey
+run_case "fast version"      "nestd 1.1.0" env NESTD_HTTP_PORT=$PORT bash scripts/nestd-fast.sh version
 
 echo "== CLI: cell delete/gc =="
 run_case "cell delete"    "" cli cell delete agent one

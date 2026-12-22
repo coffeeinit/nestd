@@ -268,7 +268,7 @@ container_firewall() ->
 http_v2_routes() ->
     {ok, {{_, 200, _}, _, Health}} =
         httpc:request("http://127.0.0.1:18788/health"),
-    ?assert(binary:match(iolist_to_binary(Health), <<"1.0.0">>) =/= nomatch),
+    ?assert(binary:match(iolist_to_binary(Health), <<"1.1.0">>) =/= nomatch),
     {ok, {{_, 200, _}, _, Asset}} =
         httpc:request("http://127.0.0.1:18788/assets/index.html"),
     ?assert(binary:match(iolist_to_binary(Asset), <<"hi">>) =/= nomatch),

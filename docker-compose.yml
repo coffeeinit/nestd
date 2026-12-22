@@ -24,7 +24,7 @@ services:
 
   nestd:
     build: .
-    image: nestd:1.0.0
+    image: nestd:1.1.0
     depends_on:
       - seaweedfs
     environment:
@@ -49,7 +49,7 @@ services:
 
   nestd-docker:
     build: .
-    image: nestd:1.0.0
+    image: nestd:1.1.0
     profiles: ["docker-sock"]
     depends_on:
       - seaweedfs

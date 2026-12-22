@@ -1,9 +1,15 @@
-%% Batched SQLite API over port to sqlite3 CLI: one port call per
-%% transaction batch (the own-package method: batch, don't hop per
-%% query). Typed {error, sqlite3_not_found} when binary absent.
+%% SQLite API over port to sqlite3 CLI.
+%% v1.1.0: persistent pooled port process per DbFile (one sqlite3
+%% process kept alive, requests serialised through it with an
+%% end-marker), instead of spawn-per-batch. Falls back to the
+%% one-shot port when the pool cannot start / dies / times out.
+%% Typed {error, sqlite3_not_found} when binary absent.
 %% SQL is operator-trusted; never interpolate untrusted input.
 -module(nestd_sqlite).
 -export([available/0, exec_batch/2, query/2]).
+
+-define(POOL, nestd_sqlite_pool).
+-define(MARKER, "__nestd_end_9f3b__").
 
 available() -> os:find_executable("sqlite3") =/= false.
 
@@ -19,12 +25,109 @@ run(DbFile, Sql) ->
     case os:find_executable("sqlite3") of
         false -> {error, sqlite3_not_found};
         Exe ->
-            Port = open_port({spawn_executable, Exe},
-                             [{args, ["-batch", "-bail", DbFile,
-                                      binary_to_list(Sql)]},
-                              binary, exit_status, stderr_to_stdout]),
-            collect(Port, <<>>)
+            case pooled(DbFile, Exe, Sql) of
+                {ok, _} = Ok -> Ok;
+                {error, {sqlite_exit, _, _}} = E -> E;
+                _Fallback -> run_oneshot(DbFile, Exe, Sql)
+            end
     end.
+
+%% ---- persistent pool -------------------------------------------
+pool_table() ->
+    case ets:info(?POOL) of
+        undefined ->
+            try ets:new(?POOL, [named_table, public, set])
+            catch error:badarg -> ?POOL end;
+        _ -> ?POOL
+    end.
+
+pooled(DbFile, Exe, Sql) ->
+    pool_table(),
+    Pid = case ets:lookup(?POOL, DbFile) of
+              [{DbFile, P}] ->
+                  case is_process_alive(P) of
+                      true -> P;
+                      false -> start_pool(DbFile, Exe)
+                  end;
+              [] -> start_pool(DbFile, Exe)
+          end,
+    Ref = make_ref(),
+    Pid ! {self(), Ref, Sql},
+    receive
+        {Ref, Result} -> Result
+    after 10000 ->
+        exit(Pid, kill), ets:delete(?POOL, DbFile), {error, timeout}
+    end.
+
+start_pool(DbFile, Exe) ->
+    Parent = self(),
+    Pid = spawn(fun() -> pool_init(Parent, DbFile, Exe) end),
+    receive {Pid, ready} -> ets:insert(?POOL, {DbFile, Pid}), Pid
+    after 5000 -> exit(Pid, kill), spawn(fun() -> ok end)
+    end.
+
+pool_init(_Parent, DbFile, Exe) ->
+    Port = open_port({spawn_executable, Exe},
+                     [{args, ["-batch", "-bail", DbFile]},
+                      binary, exit_status, stderr_to_stdout]),
+    %% WAL + NORMAL sync: durable across process crash, no fsync
+    %% per commit (the pooled-connection win).
+    port_command(Port, "PRAGMA journal_mode=WAL;\n"
+                       "PRAGMA synchronous=NORMAL;\n"
+                       ".print " ?MARKER "\n"),
+    _ = collect_until(Port, <<>>),
+    _Parent ! {self(), ready},
+    pool_loop(Port).
+
+pool_loop(Port) ->
+    receive
+        {From, Ref, Sql} ->
+            Cmd = iolist_to_binary(
+                    [Sql, "\n.print ", ?MARKER, "\n"]),
+            case (catch port_command(Port, Cmd)) of
+                true ->
+                    case collect_until(Port, <<>>) of
+                        {ok, Out} -> From ! {Ref, {ok, Out}};
+                        {error, Code, Out} ->
+                            From ! {Ref, {error, {sqlite_exit, Code, Out}}},
+                            exit(sqlite_died)
+                    end;
+                _ -> From ! {Ref, {error, port_dead}}, exit(port_dead)
+            end,
+            pool_loop(Port)
+    after 300000 ->
+        catch port_close(Port), ok
+    end.
+
+collect_until(Port, Acc) ->
+    Marker = list_to_binary(?MARKER),
+    case binary:split(Acc, Marker) of
+        [Out, _Rest] ->
+            {ok, strip_trailing_newline(Out)};
+        [_] ->
+            receive
+                {Port, {data, Data}} ->
+                    collect_until(Port, <<Acc/binary, Data/binary>>);
+                {Port, {exit_status, Code}} ->
+                    {error, Code, Acc}
+            after 10000 -> {error, timeout, Acc}
+            end
+    end.
+
+strip_trailing_newline(Bin) ->
+    Size = byte_size(Bin),
+    case Size > 0 andalso binary:at(Bin, Size - 1) =:= $\n of
+        true -> binary:part(Bin, 0, Size - 1);
+        false -> Bin
+    end.
+
+%% ---- one-shot fallback ------------------------------------------
+run_oneshot(DbFile, Exe, Sql) ->
+    Port = open_port({spawn_executable, Exe},
+                     [{args, ["-batch", "-bail", DbFile,
+                              binary_to_list(Sql)]},
+                      binary, exit_status, stderr_to_stdout]),
+    collect(Port, <<>>).
 
 collect(Port, Acc) ->
     receive

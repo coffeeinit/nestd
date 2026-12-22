@@ -1,4 +1,4 @@
-# Nestd 1.0.0 - Ubuntu 24.04 + Erlang/OTP from apt.
+# Nestd 1.1.0 - Ubuntu 24.04 + Erlang/OTP from apt.
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 # Build deps: make+erlang (Makefile compile/escript), curl (healthcheck),

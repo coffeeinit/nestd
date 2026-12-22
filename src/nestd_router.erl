@@ -9,10 +9,46 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
+%% v1.1.0 fast path: resident cells are published in a public ETS
+%% table; send/get_state go straight to the cell process, skipping
+%% the router gen_server hop (which serialised every cell). The
+%% router still owns activation/shed/monitoring; a stale ETS entry
+%% (cell died) falls back to the router path.
+-define(REG, nestd_router_reg).
 send(Class, Id, Msg) -> send("default", Class, Id, Msg).
-send(App, Class, Id, Msg) -> gen_server:call(?MODULE, {send, App, Class, Id, Msg}).
+send(App, Class, Id, Msg) ->
+    case lookup({App, Class, Id}) of
+        {ok, Pid} ->
+            try nestd_cell:message(Pid, Msg)
+            catch exit:_ -> gen_server:call(?MODULE, {send, App, Class, Id, Msg}) end;
+        none -> gen_server:call(?MODULE, {send, App, Class, Id, Msg})
+    end.
 get_state(Class, Id) -> get_state("default", Class, Id).
-get_state(App, Class, Id) -> gen_server:call(?MODULE, {get_state, App, Class, Id}).
+get_state(App, Class, Id) ->
+    case lookup({App, Class, Id}) of
+        {ok, Pid} ->
+            try nestd_cell:get_state(Pid)
+            catch exit:_ -> gen_server:call(?MODULE, {get_state, App, Class, Id}) end;
+        none -> gen_server:call(?MODULE, {get_state, App, Class, Id})
+    end.
+lookup(Key) ->
+    case ets:info(?REG) of
+        undefined -> none;
+        _ -> case ets:lookup(?REG, Key) of
+                 [{Key, Pid}] ->
+                     case is_process_alive(Pid) of
+                         true -> {ok, Pid}; false -> none end;
+                 [] -> none
+             end
+    end.
+reg_table() ->
+    case ets:info(?REG) of
+        undefined ->
+            try ets:new(?REG, [named_table, public, set,
+                               {read_concurrency, true}])
+            catch error:badarg -> ?REG end;
+        _ -> ?REG
+    end.
 set_alarm(Class, Id, Ms) -> gen_server:call(?MODULE, {set_alarm, Class, Id, Ms}).
 list_resident() -> gen_server:call(?MODULE, list).
 shed(Class, Id) -> shed("default", Class, Id).
@@ -33,7 +69,7 @@ gc_dry_run() ->
     {ok, [K || K <- nestd_store:list("cells"),
                string:find(K, "/epoch-") =/= nomatch]}.
 
-init([]) -> {ok, #{}}.
+init([]) -> reg_table(), {ok, #{}}.
 
 handle_call({send, App, C, I, Msg}, _From, M) ->
     {Pid, M2} = ensure({App, C, I}, M),
@@ -49,7 +85,10 @@ handle_call(list, _From, M) ->
 handle_call({shed, Key}, _From, M) ->
     case maps:get(Key, M, none) of
         none -> {reply, {ok, 0}, M};
-        {Pid, _} -> nestd_cell:shed(Pid), {reply, {ok, 1}, maps:remove(Key, M)}
+        {Pid, _} -> nestd_cell:shed(Pid),
+                    case ets:info(?REG) of undefined -> ok;
+                        _ -> ets:delete(?REG, Key) end,
+                    {reply, {ok, 1}, maps:remove(Key, M)}
     end;
 handle_call({shed_idle, N}, _From, M) ->
     Sorted = lists:sort([{Ts, Key} || {Key, {_Pid, Ts}} <- maps:to_list(M)]),
@@ -60,6 +99,10 @@ handle_call({shed_idle, N}, _From, M) ->
 
 handle_cast(_, M) -> {noreply, M}.
 handle_info({'DOWN', _Ref, process, Pid, _}, M) ->
+    case ets:info(?REG) of
+        undefined -> ok;
+        _ -> ets:match_delete(?REG, {'_', Pid})
+    end,
     {noreply, maps:filter(fun(_, {P, _}) -> P =/= Pid end, M)};
 handle_info(_, M) -> {noreply, M}.
 
@@ -71,6 +114,7 @@ ensure(Key = {App, C, I}, M) ->
             %% the monitor below cleans the registry entry.
             unlink(Pid),
             erlang:monitor(process, Pid),
+            reg_table(), ets:insert(?REG, {Key, Pid}),
             {Pid, M#{Key => {Pid, now_mono()}}};
         {Pid, _} -> {Pid, M}
     end.

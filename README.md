@@ -1,4 +1,4 @@
-# Nestd 1.0.0
+# Nestd 1.1.0
 
 Named stateful cells in Erlang/OTP. One cell = one actor
 (`gen_statem`) with persisted state, inbox, alarm, hibernation.
@@ -57,7 +57,7 @@ bash scripts/publish.sh             # git init/commit, gh repo
 ## Run (no compose)
 
 ```sh
-make test        # compile + 155 tests + 87 parity cases
+make test        # compile + 162 tests + 87 parity cases
 make parity      # 87/87 parity cases
 make bench       # benchmark table, writes BENCHMARK.md
 make run         # http://127.0.0.1:8787, ws :8788
@@ -110,7 +110,7 @@ Packages: `nestd_ltx`, `nestd_snap`, `nestd_store`,
 ## Dev
 
 ```sh
-make test        # compile + 155 tests + 87 parity cases
+make test        # compile + 162 tests + 87 parity cases
 make parity      # 87/87 parity cases
 make bench       # benchmark table, writes BENCHMARK.md
 make run         # dev daemon http://127.0.0.1:8787, ws :8788
@@ -125,23 +125,39 @@ verify-docker).
 ## GitHub repo + release
 
 ```sh
-unzip nestd-1.0.0.zip && cd nestd
+unzip nestd-1.1.0.zip && cd nestd
 bash scripts/publish.sh --dry-run   # check plan first
 bash scripts/publish.sh             # repo create+push+tag
-gh run watch && gh release view v1.0.0
+gh run watch && gh release view v1.1.0
 ```
 
 Tag push runs `.github/workflows/release.yml`: ubuntu-latest,
 OTP 25, `make test`, `make parity`, escript build,
-`nestd-v1.0.0.zip` + `.sha256`, GitHub Release created with
+`nestd-v1.1.0.zip` + `.sha256`, GitHub Release created with
 `GITHUB_TOKEN` (`contents: write`). Tag must match `vsn` in
-`src/nestd.app.src`. Manual check: `gh release view v1.0.0`.
+`src/nestd.app.src`. Manual check: `gh release view v1.1.0`.
 
 ## Final release
 
-Scope closed at 1.0.0: see RELEASE.md, ISSUES.md, FUTURE.md,
+Scope closed at 1.0.0, optimisation release 1.1.0: see RELEASE.md, ISSUES.md, FUTURE.md,
 CHANGELOG.md. No further updates in this scope.
 
 ## License
 
 Apache-2.0, BlackLoverTech. See LICENSE.
+
+## v1.1.0 optimisation
+
+Daemon-client CLI: with the daemon running, `nestd <cmd>` executes
+inside it via `POST /operator/cli` (no app start per command);
+standalone fallback when unreachable. For <100 ms commands use the
+thin client (no Erlang VM boot):
+
+```bash
+bash scripts/nestd-fast.sh kv get ns key
+bash scripts/nestd-fast.sh cell list
+```
+
+SQL append-log + ETS cache, pooled sqlite3 (WAL), parallel
+snapshot chunks, exclusive-create CAS, WS/router fast path.
+Before/after numbers: CHANGELOG.md, BENCHMARK.md, BENCHMARK-CMDS.md.

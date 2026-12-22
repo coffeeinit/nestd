@@ -9,24 +9,63 @@
 
 -define(CHUNK, 65536).
 
+%% v1.1.0: chunks compressed/hashed in parallel across schedulers
+%% (order preserved); small inputs stay on the calling process.
 pack_binary(Bin) ->
     Chunks = chunks(Bin),
-    Body = << <<(byte_size(C)):32, (crypto:hash(sha256, Raw))/binary, C/binary>>
-              || Raw <- Chunks, C <- [zlib:compress(Raw)] >>,
-    <<"NSNP1", (length(Chunks)):32, Body/binary>>.
+    Parts = pmap(fun(Raw) ->
+                     C = zlib:compress(Raw),
+                     <<(byte_size(C)):32,
+                       (crypto:hash(sha256, Raw))/binary, C/binary>>
+                 end, Chunks),
+    <<"NSNP1", (length(Chunks)):32,
+      (iolist_to_binary(Parts))/binary>>.
+
+%% Ordered parallel map, bounded by scheduler count.
+pmap(Fun, List) when length(List) < 8 -> [Fun(X) || X <- List];
+pmap(Fun, List) ->
+    Workers = max(1, erlang:system_info(schedulers_online)),
+    Indexed = lists:enumerate(0, List),
+    Buckets = lists:foldl(
+        fun({I, X}, Acc) ->
+            K = I rem Workers,
+            Acc#{K => [{I, X} | maps:get(K, Acc, [])]}
+        end, #{}, Indexed),
+    Parent = self(),
+    Pids = [spawn_monitor(fun() ->
+                Parent ! {self(), [{I, Fun(X)} || {I, X} <- Items]}
+            end) || Items <- maps:values(Buckets)],
+    Results = lists:append(
+        [receive {Pid, R} -> R
+                 after 60000 -> error(snap_worker_timeout) end
+         || {Pid, _Ref} <- Pids]),
+    [V || {_I, V} <- lists:keysort(1, Results)].
 
 unpack_binary(<<"NSNP1", Count:32, Rest/binary>>) ->
     unpack_chunks(Rest, Count, []);
 unpack_binary(_) -> {error, bad_snapshot}.
 
-unpack_chunks(_Rest, 0, Acc) -> {ok, iolist_to_binary(lists:reverse(Acc))};
-unpack_chunks(<<Len:32, Sha:32/binary, C:Len/binary, Rest/binary>>, N, Acc) ->
-    Raw = zlib:uncompress(C),
-    case crypto:hash(sha256, Raw) =:= Sha of
-        true -> unpack_chunks(Rest, N - 1, [Raw | Acc]);
-        false -> {error, checksum_mismatch}
-    end;
-unpack_chunks(_, _, _) -> {error, truncated_snapshot}.
+unpack_chunks(Rest, Count, _Acc) ->
+    case split_chunks(Rest, Count, []) of
+        {ok, Items} ->
+            Raws = pmap(fun({Sha, C}) ->
+                            Raw = zlib:uncompress(C),
+                            case crypto:hash(sha256, Raw) =:= Sha of
+                                true -> {ok, Raw};
+                                false -> {error, checksum_mismatch}
+                            end
+                        end, Items),
+            case [E || {error, _} = E <- Raws] of
+                [] -> {ok, iolist_to_binary([R || {ok, R} <- Raws])};
+                [E | _] -> E
+            end;
+        E -> E
+    end.
+
+split_chunks(_Rest, 0, Acc) -> {ok, lists:reverse(Acc)};
+split_chunks(<<Len:32, Sha:32/binary, C:Len/binary, Rest/binary>>, N, Acc) ->
+    split_chunks(Rest, N - 1, [{Sha, C} | Acc]);
+split_chunks(_, _, _) -> {error, truncated_snapshot}.
 
 chunks(<<>>) -> [<<>>];
 chunks(Bin) -> chunks(Bin, []).

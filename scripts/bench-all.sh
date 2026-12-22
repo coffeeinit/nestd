@@ -81,8 +81,8 @@ skip_row() {
 echo "== per-command latency (median of $RUNS) =="
 bench_cmd "help"          "$RUNS" cli help
 bench_cmd "version"       "$RUNS" cli version
-bench_cmd "diagnose"      "$RUNS" cli diagnose
-bench_cmd "alarms"        "$RUNS" cli alarms
+bench_cmd "diagnose (daemon)" "$RUNS" cli_daemon diagnose
+bench_cmd "alarms (daemon)" "$RUNS" cli_daemon alarms
 bench_cmd "http health"   "$RUNS" curl -sf -m 5 "http://127.0.0.1:$PORT/health"
 bench_cmd "http metrics"  "$RUNS" curl -sf -m 5 "http://127.0.0.1:$PORT/metrics"
 bench_cmd "http cell message" "$RUNS" curl -sf -m 5 -X POST \
@@ -92,36 +92,38 @@ bench_cmd "http cell state" "$RUNS" curl -sf -m 5 \
 bench_cmd "cell send"     "$RUNS" cli_daemon cell send agent bench hello
 bench_cmd "cell list"     "$RUNS" cli_daemon cell list
 bench_cmd "cell inspect"  "$RUNS" cli_daemon cell inspect agent bench
-bench_cmd "logs"          "$RUNS" cli logs agent bench
+bench_cmd "logs (daemon)" "$RUNS" cli_daemon logs agent bench
 mkdir -p "$TMP/app"; printf 'http_port: %s\n' "$PORT" > "$TMP/app/nestd.yml"
 bench_cmd "deploy <dir> gen1" 1 cli deploy "$TMP/app"
 bench_cmd "deploy <dir> gen2" 1 cli deploy "$TMP/app"
-bench_cmd "deploy current" "$RUNS" cli deploy current
-bench_cmd "deploy list"   "$RUNS" cli deploy list
+bench_cmd "deploy current (daemon)" "$RUNS" cli_daemon deploy current
+bench_cmd "deploy list (daemon)" "$RUNS" cli_daemon deploy list
 bench_cmd "deploy rollback" 1 cli deploy rollback
 bench_cmd "deploy prune"  1 cli deploy prune 1
-bench_cmd "kv put"        "$RUNS" cli kv put bench key value
-bench_cmd "kv get"        "$RUNS" cli kv get bench key
-bench_cmd "kv list"       "$RUNS" cli kv list bench
+bench_cmd "kv put (daemon)" "$RUNS" cli_daemon kv put bench key value
+bench_cmd "kv get (daemon)" "$RUNS" cli_daemon kv get bench key
+bench_cmd "kv list (daemon)" "$RUNS" cli_daemon kv list bench
 bench_cmd "kv delete"     1 cli kv delete bench key
-bench_cmd "queue push"    "$RUNS" cli queue push benchq msg
-bench_cmd "queue pull"    "$RUNS" cli queue pull benchq
+bench_cmd "queue push (daemon)" "$RUNS" cli_daemon queue push benchq msg
+bench_cmd "queue pull (daemon)" "$RUNS" cli_daemon queue pull benchq
 bench_cmd "queue ack"     1 cli queue ack benchq 1
 bench_cmd "queue nack"    1 cli queue nack benchq 2
-bench_cmd "queue dlq"     "$RUNS" cli queue dlq benchq
+bench_cmd "queue dlq (daemon)" "$RUNS" cli_daemon queue dlq benchq
 bench_cmd "sql create-table" 1 cli sql create-table benchdb t
-bench_cmd "sql insert"    "$RUNS" cli sql insert benchdb t '{"name":"x"}'
-bench_cmd "sql select"    "$RUNS" cli sql select benchdb t
-bench_cmd "sql tables"    "$RUNS" cli sql tables benchdb
-bench_cmd "object put"    "$RUNS" cli object put benchb key text
-bench_cmd "object get"    "$RUNS" cli object get benchb key
-bench_cmd "object head"   "$RUNS" cli object head benchb key
-bench_cmd "object list"   "$RUNS" cli object list benchb
+bench_cmd "sql insert (daemon)" "$RUNS" cli_daemon sql insert benchdb t '{"name":"x"}'
+bench_cmd "sql select (daemon)" "$RUNS" cli_daemon sql select benchdb t
+bench_cmd "sql tables (daemon)" "$RUNS" cli_daemon sql tables benchdb
+bench_cmd "object put (daemon)" "$RUNS" cli_daemon object put benchb key text
+bench_cmd "object get (daemon)" "$RUNS" cli_daemon object get benchb key
+bench_cmd "object head (daemon)" "$RUNS" cli_daemon object head benchb key
+bench_cmd "object list (daemon)" "$RUNS" cli_daemon object list benchb
 bench_cmd "object delete" 1 cli object delete benchb key
 bench_cmd "backup"        1 cli backup "$TMP/backup.snap"
 bench_cmd "backup restore" 1 cli backup restore "$TMP/backup.snap" "$TMP/restored"
 bench_cmd "cell delete"   1 cli cell delete agent bench
-bench_cmd "cell gc --dry-run" "$RUNS" cli cell gc --dry-run
+bench_cmd "cell gc (daemon)" "$RUNS" cli_daemon cell gc --dry-run
+bench_cmd "cell list (fast.sh)" "$RUNS" env NESTD_HTTP_PORT=$PORT bash scripts/nestd-fast.sh cell list
+bench_cmd "version (fast.sh)" "$RUNS" env NESTD_HTTP_PORT=$PORT bash scripts/nestd-fast.sh version
 
 echo "== docker / seaweedfs (if available) =="
 if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
@@ -146,9 +148,9 @@ fi
   echo "# Nestd per-command benchmark"
   echo
   echo "Host: $(uname -srm), OTP $(erl -noshell -eval 'io:format("~s",[erlang:system_info(otp_release)]),halt().' 2>/dev/null), date $(date -u +%FT%TZ)."
-  echo "CLI timings include Erlang VM + app startup per invocation"
-  echo "(each standalone cmd starts its own app); HTTP timings are"
-  echo "against the running daemon. Core table: BENCHMARK.md."
+  echo "Daemon cmds run via operator API (VM boot only, no app"
+  echo "start); standalone cmds start their own app. HTTP timings"
+  echo "are against the running daemon. Core table: BENCHMARK.md."
   echo
   echo "| command | median ms | runs | status |"
   echo "|---|---:|---:|---|"

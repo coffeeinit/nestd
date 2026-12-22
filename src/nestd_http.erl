@@ -87,7 +87,7 @@ json(Code, Map) -> {Code, <<"application/json">>, nestd_json:encode(Map)}.
 route(<<"GET">>, Path, _, _) when Path =:= <<"/health">>;
                                    Path =:= <<"/.well-known/nestd/health">> ->
     json(200, #{status => <<"ok">>, service => <<"nestd">>,
-                version => <<"1.0.0">>,
+                version => <<"1.1.0">>,
                 node => list_to_binary(nestd_fleet:node_id())});
 route(<<"GET">>, <<"/metrics">>, _, _) ->
     case nestd_features:check(telemetry) of
@@ -112,17 +112,37 @@ route(Method, Path, Headers, Body) ->
         _ -> route2(Method, Segs, Body)
     end.
 
+%% Operator API: /operator/status (probe) and POST /operator/cli
+%% {args:[...]} -> runs the CLI command inside the daemon
+%% (v1.1.0 daemon-client mode). HMAC-signed when a secret is set.
 operator(Method, Path, Headers, Body) ->
     case nestd_auth:secret() of
-        none -> json(200, #{operator => true, signed => false});
+        none -> operator_run(Method, Path, Body, false);
         Secret ->
             Now = erlang:system_time(second),
             case nestd_auth:verify(Secret, Method, Path, Body, Headers, Now) of
-                ok -> json(200, #{operator => true, signed => true});
+                ok -> operator_run(Method, Path, Body, true);
                 {error, Reason} ->
                     json(401, #{error => atom_to_binary(Reason, utf8)})
             end
     end.
+
+operator_run(<<"POST">>, <<"/operator/cli">>, Body, _Signed) ->
+    Args = case (catch nestd_json:decode(Body)) of
+               #{<<"args">> := List} when is_list(List) ->
+                   [binary_to_list(A) || A <- List, is_binary(A)];
+               _ -> []
+           end,
+    case Args of
+        [] -> json(400, #{ok => false, error => <<"bad_args">>});
+        _ ->
+            case nestd_cli:operator_dispatch(Args) of
+                {ok, Out} -> json(200, #{ok => true, output => Out});
+                {error, Err} -> json(200, #{ok => false, error => Err})
+            end
+    end;
+operator_run(_Method, _Path, _Body, Signed) ->
+    json(200, #{operator => true, signed => Signed}).
 
 route2(<<"POST">>, Segs, Body) ->
     case Segs of

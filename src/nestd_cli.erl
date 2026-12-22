@@ -3,7 +3,7 @@
 %% parse/1 + dispatch/1 are the testable core (no halt);
 %% main/1 is the escript entry and keeps prior behaviour.
 -module(nestd_cli).
--export([main/1, parse/1, dispatch/1, help/0]).
+-export([main/1, parse/1, dispatch/1, help/0, operator_dispatch/1]).
 
 help() ->
     "usage: nestd <command>\n"
@@ -79,7 +79,7 @@ dispatch(deploy_list) -> {ok, nestd_deploy:list_generations()};
 dispatch({deploy_prune, Keep}) -> nestd_deploy:prune(Keep);
 dispatch({cell_delete, C, I}) -> nestd_router:delete_cell(C, I);
 dispatch(cell_gc_dry_run) -> nestd_router:gc_dry_run();
-dispatch(version) -> {ok, "nestd 1.0.0"};
+dispatch(version) -> {ok, "nestd 1.1.0"};
 dispatch({kv_get, Ns, K}) ->
     case nestd_kv:get(Ns, K) of
         {ok, V} -> {ok, V};
@@ -137,11 +137,154 @@ ensure_queue() ->
         _ -> ok
     end.
 
-main(["dev"]) ->
+%% ---- operator dispatch (daemon side, POST /operator/cli) -------
+%% Args are strings, same as CLI argv. Returns {ok, OutputBinary}
+%% | {error, ReasonBinary}. Runs inside the daemon: no app start,
+%% no VM boot per command (v1.1.0 daemon-client mode).
+operator_dispatch(Args) ->
+    try operator_run(Args)
+    catch C:R -> {error, iolist_to_binary(
+                     io_lib:format("~p:~p", [C, R]))}
+    end.
+
+operator_run(["version"]) -> {ok, <<"nestd 1.1.0">>};
+operator_run(["help"]) -> {ok, list_to_binary(help())};
+operator_run(["diagnose"]) ->
+    Key = "probe/local-" ++
+          integer_to_list(erlang:system_time(microsecond)) ++ "-" ++
+          integer_to_list(erlang:unique_integer([positive])),
+    {ok, 1} = nestd_store:put_cas(Key, a, none),
+    Cas = nestd_store:put_cas(Key, b, none),
+    {ok, iolist_to_binary(io_lib:format(
+        "nestd 1.1.0 (daemon)~n"
+        "local CAS probe: ~p (expect conflict)~n"
+        "docker socket: ~s available: ~p~n"
+        "features: ~p~n"
+        "sqlite3 binary: ~p~n"
+        "fleet lease: ~p accepting: ~p~n"
+        "deploy generation: ~p~n"
+        "resident cells: ~p~n",
+        [Cas, nestd_docker:default_socket(), nestd_docker:available(),
+         nestd_features:all(), os:find_executable("sqlite3"),
+         nestd_fleet:lease_status(), nestd_fleet:accepting(),
+         nestd_deploy:current_generation(),
+         nestd_router:list_resident()]))};
+operator_run(["alarms"]) ->
+    {ok, iolist_to_binary(io_lib:format("~p", [nestd_waker:hints()]))};
+operator_run(["cell", "send", Class, Id, Msg]) ->
+    {ok, State} = nestd_router:send(Class, Id, list_to_binary(Msg)),
+    {ok, nestd_json:encode(#{ok => true,
+                             count => maps:get(count, State)})};
+operator_run(["cell", "list"]) ->
+    Resident = [[list_to_binary(C), list_to_binary(I)]
+                || {C, I} <- nestd_router:list_resident()],
+    {ok, nestd_json:encode(#{status => <<"ok">>, service => <<"nestd">>,
+                             version => <<"1.1.0">>,
+                             resident => Resident})};
+operator_run(["cell", "inspect", Class, Id]) ->
+    {ok, State} = nestd_router:get_state(Class, Id),
+    {ok, nestd_json:encode(#{count => maps:get(count, State),
+                             messages => maps:get(messages, State)})};
+operator_run(["logs", Class, Id]) ->
+    Lines = nestd_log:tail(Class, Id, 50),
+    {ok, iolist_to_binary([[L, "\n"] || L <- Lines])};
+operator_run(Args) ->
+    case parse(Args) of
+        {ok, Cmd} ->
+            case dispatch(Cmd) of
+                {ok, Output} -> {ok, format_output(Output)};
+                {error, Reason} ->
+                    {error, iolist_to_binary(
+                              io_lib:format("~p", [Reason]))}
+            end;
+        {error, _} -> {error, <<"usage">>}
+    end.
+
+format_output(B) when is_binary(B) -> B;
+format_output(S) when is_list(S) ->
+    case io_lib:printable_list(S) of
+        true -> list_to_binary(S);
+        false -> iolist_to_binary(io_lib:format("~p", [S]))
+    end;
+format_output(Term) -> iolist_to_binary(io_lib:format("~p", [Term])).
+
+%% ---- daemon client (CLI side) -----------------------------------
+%% If a daemon answers on NESTD_HTTP_PORT, run the command there
+%% via POST /operator/cli (raw gen_tcp, no inets/app startup).
+%% Connect failure -> standalone fallback (previous behaviour).
+%% NESTD_DAEMON=0 forces standalone.
+daemon_try(Args) ->
+    case os:getenv("NESTD_DAEMON") of
+        "0" -> fallback;
+        _ ->
+            Port = nestd_http:port(),
+            case gen_tcp:connect("127.0.0.1", Port,
+                                 [binary, {active, false}, {packet, raw}],
+                                 250) of
+                {ok, Sock} -> daemon_call(Sock, Args);
+                {error, _} -> fallback
+            end
+    end.
+
+daemon_call(Sock, Args) ->
+    Body = nestd_json:encode(
+             #{args => [list_to_binary(A) || A <- Args]}),
+    Headers = operator_headers(Body),
+    Req = iolist_to_binary(
+        ["POST /operator/cli HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+         "Content-Type: application/json\r\nContent-Length: ",
+         integer_to_binary(byte_size(Body)), "\r\n", Headers,
+         "Connection: close\r\n\r\n", Body]),
+    ok = gen_tcp:send(Sock, Req),
+    Resp = recv_all(Sock, <<>>),
+    gen_tcp:close(Sock),
+    case binary:split(Resp, <<"\r\n\r\n">>) of
+        [_Head, RespBody] ->
+            case (catch nestd_json:decode(RespBody)) of
+                #{<<"ok">> := true, <<"output">> := Out} ->
+                    io:format("~s~n", [Out]), halt(0);
+                #{<<"ok">> := false, <<"error">> := Err} ->
+                    io:format("error: ~s~n", [Err]), halt(1);
+                _ -> fallback
+            end;
+        _ -> fallback
+    end.
+
+operator_headers(Body) ->
+    case os:getenv("NESTD_OPERATOR_SECRET") of
+        false -> "";
+        Secret ->
+            Ts = erlang:system_time(second),
+            Nonce = <<"cli-", (integer_to_binary(
+                        erlang:unique_integer([positive])))/binary>>,
+            Sig = nestd_auth:sign(list_to_binary(Secret), <<"POST">>,
+                                  <<"/operator/cli">>, Body, Ts, Nonce),
+            ["x-nestd-ts: ", integer_to_binary(Ts), "\r\n",
+             "x-nestd-nonce: ", Nonce, "\r\n",
+             "x-nestd-signature: ", Sig, "\r\n"]
+    end.
+
+recv_all(Sock, Acc) ->
+    case gen_tcp:recv(Sock, 0, 10000) of
+        {ok, Data} -> recv_all(Sock, <<Acc/binary, Data/binary>>);
+        _ -> Acc
+    end.
+
+%% Entry: dev/help run locally; every other command tries the
+%% daemon first (fast), standalone app-start fallback.
+main(["dev"]) -> standalone_main(["dev"]);
+main(["help"]) -> io:format("~s", [help()]), halt(0);
+main(["--help"]) -> io:format("~s", [help()]), halt(0);
+main(Args) ->
+    case daemon_try(Args) of
+        fallback -> standalone_main(Args)
+    end.
+
+standalone_main(["dev"]) ->
     {ok, _} = application:ensure_all_started(nestd),
     io:format("nestd dev on http://127.0.0.1:~p~n", [nestd_http:port()]),
     receive after infinity -> ok end;
-main(["diagnose"]) ->
+standalone_main(["diagnose"]) ->
     {ok, _} = application:ensure_all_started(nestd),
     %% unique_integer repeats across VM restarts; add wall time
     %% so repeated diagnose runs never collide on the probe key.
@@ -160,21 +303,21 @@ main(["diagnose"]) ->
     io:format("deploy generation: ~p~n", [nestd_deploy:current_generation()]),
     io:format("resident cells: ~p~n", [nestd_router:list_resident()]),
     halt(0);
-main(["cell", "send", Class, Id, Msg]) ->
+standalone_main(["cell", "send", Class, Id, Msg]) ->
     io:format("~s~n", [http_post("/cell/" ++ Class ++ "/" ++ Id ++ "/message",
                                  nestd_json:encode(#{message => list_to_binary(Msg)}))]),
     halt(0);
-main(["cell", "list"]) ->
+standalone_main(["cell", "list"]) ->
     io:format("~s~n", [http_get("/health")]), halt(0);
-main(["cell", "inspect", Class, Id]) ->
+standalone_main(["cell", "inspect", Class, Id]) ->
     io:format("~s~n", [http_get("/cell/" ++ Class ++ "/" ++ Id ++ "/state")]), halt(0);
-main(["logs", Class, Id]) ->
+standalone_main(["logs", Class, Id]) ->
     {ok, _} = application:ensure_all_started(nestd),
     [io:format("~s~n",[L]) || L <- nestd_log:tail(Class, Id, 50)], halt(0);
-main(["alarms"]) ->
+standalone_main(["alarms"]) ->
     {ok, _} = application:ensure_all_started(nestd),
     io:format("~p~n", [nestd_waker:hints()]), halt(0);
-main(Args) ->
+standalone_main(Args) ->
     case parse(Args) of
         {ok, Cmd} ->
             {ok, _} = application:ensure_all_started(nestd),

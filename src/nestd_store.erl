@@ -1,7 +1,14 @@
 %% Local directory store with conditional put (CAS).
 %% Layout mirrors bucket layout: cells/<class>/<id>/own.json etc.
 %% Values are Erlang terms in files {Version, Value}; CAS compares Version.
-%% Single-host semantics: lock directory via atomic mkdir, write temp + rename.
+%% v1.1.0 fast paths (benchmark-driven, CAS 500 claimants):
+%%  - put_cas(Expected=none): atomic exclusive create, no lock at all;
+%%    exactly one of N claimants wins, losers get {error, conflict}
+%%    without spinning on a lock directory.
+%%  - put/put_binary: tmp file + atomic rename, no global lock.
+%%  - put_cas(Expected=integer): per-key lock (hash of key) instead
+%%    of one global lock, exponential backoff + jitter on contention
+%%    so unrelated keys never block each other.
 %% Multi-host authority is the bucket (nestd_s3 conditional PUT); this
 %% store is dev / single-node mode.
 -module(nestd_store).
@@ -14,25 +21,39 @@ path(Key) ->
     Parts = [P || P <- string:split(Key, "/", all), P =/= "", P =/= "..", P =/= "."],
     filename:join([dir() | Parts]).
 
-put(Key, Value) -> with_lock(fun() ->
-    Ver = case read(Key) of {ok, V, _} -> V + 1; not_found -> 1 end,
-    write(Key, Ver, Value), {ok, Ver} end).
+%% Unconditional put: atomic rename, no lock, no read-back.
+%% Version is a monotonic-ish unique integer; CAS callers use the
+%% version returned by get/1, so exact sequence does not matter.
+put(Key, Value) ->
+    Ver = erlang:unique_integer([positive, monotonic]),
+    write(Key, Ver, Value), {ok, Ver}.
 
 %% Expected = none (must not exist) | integer version.
-put_cas(Key, Value, Expected) -> with_lock(fun() ->
-    case read(Key) of
-        not_found when Expected =:= none -> write(Key, 1, Value), {ok, 1};
-        {ok, Expected, _} -> write(Key, Expected + 1, Value), {ok, Expected + 1};
-        _ -> {error, conflict}
-    end end).
+put_cas(Key, Value, none) ->
+    P = path(Key), ok = filelib:ensure_dir(P),
+    case file:open(P, [write, exclusive, raw, binary]) of
+        {ok, Fd} ->
+            ok = file:write(Fd, term_to_binary({1, Value})),
+            ok = file:close(Fd),
+            {ok, 1};
+        {error, eexist} -> {error, conflict};
+        {error, Reason} -> {error, Reason}
+    end;
+put_cas(Key, Value, Expected) when is_integer(Expected) ->
+    with_key_lock(Key, fun() ->
+        case read(Key) of
+            {ok, Expected, _} ->
+                write(Key, Expected + 1, Value), {ok, Expected + 1};
+            _ -> {error, conflict}
+        end end).
 
 get(Key) -> read(Key).
 
 %% Raw binary objects (deploy bundles, assets snapshots).
-put_binary(Key, Bin) -> with_lock(fun() ->
+put_binary(Key, Bin) ->
     P = path(Key), ok = filelib:ensure_dir(P),
-    Tmp = P ++ ".tmp." ++ integer_to_list(erlang:unique_integer([positive])),
-    ok = file:write_file(Tmp, Bin), ok = file:rename(Tmp, P), ok end).
+    Tmp = tmp_name(P),
+    ok = file:write_file(Tmp, Bin), ok = file:rename(Tmp, P), ok.
 
 get_binary(Key) ->
     case file:read_file(path(Key)) of
@@ -45,30 +66,45 @@ delete(Key) -> file:delete(path(Key)), ok.
 list(Prefix) ->
     Base = path(Prefix),
     Files = filelib:wildcard(filename:join(Base, "**"), []),
-    [string:prefix(F, dir() ++ "/") || F <- Files, filelib:is_regular(F)].
+    [string:prefix(F, dir() ++ "/") || F <- Files, filelib:is_regular(F),
+                                       string:prefix(F, dir() ++ "/") =/= nomatch].
 
 read(Key) ->
     case file:read_file(path(Key)) of
-        {ok, Bin} -> {Ver, Val} = binary_to_term(Bin), {ok, Ver, Val};
-        {error, enoent} -> not_found;
+        {ok, Bin} ->
+            try {Ver, Val} = binary_to_term(Bin), {ok, Ver, Val}
+            catch _:_ -> not_found end;
         {error, _} -> not_found
     end.
 
 write(Key, Ver, Value) ->
     P = path(Key), ok = filelib:ensure_dir(P),
-    Tmp = P ++ ".tmp." ++ integer_to_list(erlang:unique_integer([positive])),
+    Tmp = tmp_name(P),
     ok = file:write_file(Tmp, term_to_binary({Ver, Value})),
     ok = file:rename(Tmp, P).
 
-with_lock(Fun) ->
-    Lock = filename:join(dir(), ".lock"),
-    ok = filelib:ensure_dir(filename:join(dir(), "x")),
-    acquire(Lock, 15000),
+tmp_name(P) ->
+    P ++ ".tmp." ++ integer_to_list(erlang:unique_integer([positive])) ++
+        "." ++ integer_to_list(erlang:system_time(microsecond)).
+
+%% Per-key lock: only same-key CAS contenders serialise.
+with_key_lock(Key, Fun) ->
+    Hash = integer_to_list(erlang:phash2(Key, 16#ffffffff), 16),
+    Lock = filename:join([dir(), ".locks", Hash ++ ".lock"]),
+    ok = filelib:ensure_dir(filename:join([dir(), ".locks", "x"])),
+    acquire(Lock, 0),
     try Fun() after file:del_dir(Lock) end.
 
-acquire(_Lock, 0) -> error(store_lock_timeout);
-acquire(Lock, N) ->
+%% Exponential backoff with jitter: 1,2,4,... capped 25 ms + rand.
+acquire(_Lock, Attempt) when Attempt > 400 -> error(store_lock_timeout);
+acquire(Lock, Attempt) ->
     case file:make_dir(Lock) of
         ok -> ok;
-        {error, eexist} -> timer:sleep(2), acquire(Lock, N - 1)
+        {error, eexist} ->
+            Base = min(25, 1 bsl min(Attempt, 5)),
+            timer:sleep(Base + rand:uniform(Base)),
+            acquire(Lock, Attempt + 1);
+        {error, enoent} ->
+            ok = filelib:ensure_dir(filename:join([dir(), ".locks", "x"])),
+            acquire(Lock, Attempt + 1)
     end.

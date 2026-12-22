@@ -57,6 +57,15 @@ echo "repo=$REPO visibility=$VIS tag=$TAG dry_run=$DRY"
 
 # --- git init / commit ------------------------------------------
 [ -d .git ] || run git init -b main
+# Detached HEAD guard (v1.1.0): bundle checkouts land detached;
+# committing there loses the commit from main. Force onto main.
+if [ -d .git ]; then
+  BRANCH="$(git symbolic-ref --short -q HEAD || echo DETACHED)"
+  if [ "$BRANCH" != "main" ]; then
+    echo "note: on '$BRANCH', switching to main (checkout -B main)"
+    run git checkout -B main
+  fi
+fi
 run git add .
 if [ $DRY -eq 1 ]; then
   echo "DRY-RUN: git commit -m \"$MSG\" (if changes staged)"

@@ -1,4 +1,26 @@
 # Changelog
+
+## 1.1.0 (2026-12-22) — benchmark-driven optimisation
+
+- CLI daemon-client mode: commands run inside the running daemon
+  via `POST /operator/cli` (HMAC-signed when a secret is set),
+  standalone fallback, `NESTD_DAEMON=0` forces standalone.
+  `scripts/nestd-fast.sh` thin curl client for <100 ms cmds
+  (Erlang VM boot alone is ~220-370 ms per escript invocation).
+- SQL: ETS cache + append-log inserts + incremental indexes
+  (~700 -> ~2,500 insert+select/s); sqlite3 persistent pooled
+  port process with WAL (~45 ms -> ~1.3 ms per batch).
+- WS: router ETS fast path (direct-to-cell), reply capped at
+  last 50 messages, chunk-XOR unmask (~1,000 -> ~2,200 echo/s).
+- Snapshot: parallel chunk compress/hash + unpack across
+  schedulers (pack ~177 -> ~277-340 MB/s).
+- CAS: exclusive-create claim (no lock), per-key lock with
+  backoff+jitter, lock-free put (500 claimants ~2,300 ms ->
+  ~75-130 ms, exactly 1 winner).
+- publish.sh detached-HEAD guard; CI/release hardening
+  (OTP 25 on ubuntu-22.04, sqlite3/zip, workspace zip path).
+- Tests: +7 v8 (162 total), test-cmds 62, parity 87/87.
+
 ## 1.0.0 (2026-12-22)
 Final closure. Audit vs celld 0.6.3 + upstream issues (ISSUES.md).
 Added cell delete, cell gc --dry-run, deploy list/prune,

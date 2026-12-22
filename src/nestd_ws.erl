@@ -113,9 +113,16 @@ handle_data(Sock, Class, Id, Rest, Op, Payload, false, _Frag) ->
     loop(Sock, Class, Id, Rest, {Op, Payload});
 handle_data(Sock, Class, Id, Rest, Op, Payload, true, _Frag) ->
     {ok, State} = nestd_router:send(Class, Id, Payload),
+    %% v1.1.0 fast path: reply carries count + last 50 messages
+    %% only (full history via HTTP /cell/:c/:i/state). Encoding the
+    %% whole growing history per frame was O(n^2) on echo.
+    Msgs = maps:get(messages, State),
+    Recent = case length(Msgs) > 50 of
+                 true -> lists:nthtail(length(Msgs) - 50, Msgs);
+                 false -> Msgs
+             end,
     Reply = nestd_json:encode(
-        #{count => maps:get(count, State),
-          messages => maps:get(messages, State)}),
+        #{count => maps:get(count, State), messages => Recent}),
     gen_tcp:send(Sock, encode_frame(Op, Reply)),
     loop(Sock, Class, Id, Rest, none).
 
@@ -169,7 +176,15 @@ frame_len(126, <<Len:16, Rest/binary>>) -> {Len, Rest};
 frame_len(127, <<Len:64, Rest/binary>>) -> {Len, Rest};
 frame_len(_, _) -> incomplete.
 
+%% v1.1.0: 4-byte chunk XOR, no list conversion per byte.
 unmask(Payload, <<>>) -> Payload;
-unmask(Payload, Mask) ->
-    << <<(B bxor binary:at(Mask, I rem 4))>>
-       || {I, B} <- lists:enumerate(0, binary_to_list(Payload)) >>.
+unmask(Payload, <<M0, M1, M2, M3>>) -> unmask(Payload, M0, M1, M2, M3, <<>>).
+unmask(<<A, B, C, D, Rest/binary>>, M0, M1, M2, M3, Acc) ->
+    unmask(Rest, M0, M1, M2, M3,
+           <<Acc/binary, (A bxor M0), (B bxor M1), (C bxor M2), (D bxor M3)>>);
+unmask(<<A, B, C>>, M0, M1, M2, _M3, Acc) ->
+    <<Acc/binary, (A bxor M0), (B bxor M1), (C bxor M2)>>;
+unmask(<<A, B>>, M0, M1, _M2, _M3, Acc) ->
+    <<Acc/binary, (A bxor M0), (B bxor M1)>>;
+unmask(<<A>>, M0, _M1, _M2, _M3, Acc) -> <<Acc/binary, (A bxor M0)>>;
+unmask(<<>>, _M0, _M1, _M2, _M3, Acc) -> Acc.

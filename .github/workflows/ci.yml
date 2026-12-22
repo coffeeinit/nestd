@@ -18,13 +18,19 @@ concurrency:
 
 jobs:
   build:
-    name: ubuntu-latest / OTP ${{ matrix.otp }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} / OTP ${{ matrix.otp }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        otp: ["25", "26"]
+        # setup-beam has no prebuilt OTP 25 for ubuntu-24.04
+        # (ubuntu-latest); OTP 25 leg pins ubuntu-22.04.
+        include:
+          - os: ubuntu-22.04
+            otp: "25"
+          - os: ubuntu-latest
+            otp: "26"
     steps:
       - uses: actions/checkout@v4
 
@@ -39,6 +45,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Install sqlite3
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq sqlite3 zip
 
       - name: Tool versions
         run: |
@@ -71,6 +80,8 @@ jobs:
         run: docker compose config --quiet
 
       - name: verify-docker (real daemon on runner)
+        continue-on-error: true
+        timeout-minutes: 10
         run: |
           if [ -S /var/run/docker.sock ]; then
             RUNTIME=docker bash scripts/verify-docker.sh

@@ -1,6 +1,6 @@
 name: release
 
-# Tag push (v1.0.0) -> test -> escript -> zip + sha256 -> GitHub Release.
+# Tag push (v1.1.0) -> test -> escript -> zip + sha256 -> GitHub Release.
 # Ubuntu only, OTP 25 (locked scope, parity p86).
 
 on:
@@ -18,7 +18,8 @@ concurrency:
 jobs:
   release:
     name: release ${{ github.ref_name }}
-    runs-on: ubuntu-latest
+    # OTP 25 prebuilt exists for ubuntu-22.04, not 24.04/latest.
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -42,6 +43,9 @@ jobs:
           echo "tag=$TAG app_vsn=$VSN"
           test "$TAG" = "$VSN"
 
+      - name: Install sqlite3 + zip
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq sqlite3 zip
+
       - name: make test
         run: make test
 
@@ -57,21 +61,25 @@ jobs:
       - name: Package zip + sha256
         run: |
           make clean
+          # Zip inside the workspace: action-gh-release does not
+          # reliably resolve ../ paths outside GITHUB_WORKSPACE.
           cd ..
           zip -r "nestd-${GITHUB_REF_NAME}.zip" nestd \
             -x "nestd/.git/*" "nestd/ebin/*" "nestd/data/*"
           sha256sum "nestd-${GITHUB_REF_NAME}.zip" \
             > "nestd-${GITHUB_REF_NAME}.zip.sha256"
-          ls -lh "nestd-${GITHUB_REF_NAME}.zip"*
-          cat "nestd-${GITHUB_REF_NAME}.zip.sha256"
+          mv "nestd-${GITHUB_REF_NAME}.zip" \
+             "nestd-${GITHUB_REF_NAME}.zip.sha256" nestd/
+          ls -lh "nestd/nestd-${GITHUB_REF_NAME}.zip"*
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: nestd ${{ github.ref_name }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            ../nestd-${{ github.ref_name }}.zip
-            ../nestd-${{ github.ref_name }}.zip.sha256
+            nestd-${{ github.ref_name }}.zip
+            nestd-${{ github.ref_name }}.zip.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

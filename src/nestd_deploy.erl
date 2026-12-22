@@ -13,8 +13,8 @@ deploy(Dir) ->
         true ->
             Files = [F || F <- filelib:wildcard(filename:join(Dir, "**")),
                           filelib:is_regular(F)],
-            Tmp = "/tmp/nestd-deploy-" ++
-                  integer_to_list(erlang:unique_integer([positive])) ++ ".tar",
+            Tmp = filename:join(os:getenv("TMPDIR", "/tmp"), "nestd-deploy-" ++
+                  integer_to_list(erlang:unique_integer([positive])) ++ ".tar"),
             Rel = [{string:prefix(F, Dir ++ "/"), F} || F <- Files],
             case erl_tar:create(Tmp, Rel) of
                 ok ->

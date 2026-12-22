@@ -219,7 +219,7 @@ telemetry_observer_metrics() ->
     ?assert(binary:match(Bin, <<"process_count">>) =/= nomatch),
     {ok, {{_, 200, _}, _, Health}} =
         httpc:request("http://127.0.0.1:18801/health"),
-    ?assert(binary:match(iolist_to_binary(Health), <<"1.0.0">>) =/= nomatch).
+    ?assert(binary:match(iolist_to_binary(Health), <<"1.1.0">>) =/= nomatch).
 
 gen_statem_gates_deep() ->
     {ok, Pid} = nestd_cell:start_link("agent", "gate1"),

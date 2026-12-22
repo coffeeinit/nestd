@@ -12,7 +12,7 @@ compile:
 
 test: compile
 	$(ERLC) -o $(EBIN) $(TEST)
-	erl -noshell -pa $(EBIN) -eval 'case {nestd_tests:run(), nestd_v2_tests:run(), nestd_v3_tests:run(), nestd_v4a_tests:run(), nestd_v4b_tests:run(), nestd_v4c_tests:run(), nestd_v4d_tests:run(), nestd_conformance_tests:run(), nestd_v5a_tests:run(), nestd_v5b_tests:run(), nestd_v6_tests:run(), nestd_v7_tests:run(), parity_tests:run()} of {ok,ok,ok,ok,ok,ok,ok,ok,ok,ok,ok,ok,ok} -> halt(0); _ -> halt(1) end.'
+	erl -noshell -pa $(EBIN) -eval 'case {nestd_tests:run(), nestd_v2_tests:run(), nestd_v3_tests:run(), nestd_v4a_tests:run(), nestd_v4b_tests:run(), nestd_v4c_tests:run(), nestd_v4d_tests:run(), nestd_conformance_tests:run(), nestd_v5a_tests:run(), nestd_v5b_tests:run(), nestd_v6_tests:run(), nestd_v7_tests:run(), nestd_v8_tests:run(), parity_tests:run()} of {ok,ok,ok,ok,ok,ok,ok,ok,ok,ok,ok,ok,ok,ok} -> halt(0); _ -> halt(1) end.'
 
 run: compile
 	erl -pa $(EBIN) -eval 'application:ensure_all_started(nestd), io:format("nestd on ~p~n",[nestd_http:port()]).'

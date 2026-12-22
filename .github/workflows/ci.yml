@@ -1,0 +1,79 @@
+name: ci
+
+# Nestd is Ubuntu-only by scope (Jana decision, parity p86).
+# Matrix: ubuntu-latest x OTP 25 / 26, full suite incl. v6.
+# No other OS legs. Docker daemon is present on ubuntu runners;
+# container proof script runs against it when available.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ubuntu-latest / OTP ${{ matrix.otp }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        otp: ["25", "26"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Tool versions
+        run: |
+          cat /etc/os-release | head -2
+          erl -noshell -eval 'io:format("OTP ~s~n",[erlang:system_info(otp_release)]), halt(0).'
+          node --version
+          python3 --version
+          sqlite3 --version || echo "no sqlite3 CLI (typed-error path exercised)"
+          docker --version || echo "no docker CLI"
+
+      # Full suite: nestd_tests, v2, v3, v4a, v4b, v4c, v4d,
+      # conformance, v5a, v5b, v6, parity (see Makefile test).
+      - name: make test
+        run: make test
+
+      - name: make parity
+        run: make parity
+
+      - name: escript smoke
+        run: |
+          make escript
+          ./bin/nestd version
+          ./bin/nestd diagnose
+
+      # Every CLI command + HTTP endpoint, PASS/FAIL per cmd.
+      - name: test all cmds
+        run: NESTD_SKIP_BUILD=1 bash scripts/test-cmds.sh
+
+      - name: compose config validate
+        run: docker compose config --quiet
+
+      - name: verify-docker (real daemon on runner)
+        run: |
+          if [ -S /var/run/docker.sock ]; then
+            RUNTIME=docker bash scripts/verify-docker.sh
+          else
+            echo "SKIP no docker socket on runner"
+          fi

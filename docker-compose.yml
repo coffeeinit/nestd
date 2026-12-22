@@ -1,0 +1,72 @@
+# Nestd on Ubuntu + Docker: SeaweedFS (Go) S3 bucket + nestd.
+# MinIO images were removed from Docker Hub / quay anonymous pull
+# broke, so the bucket is SeaweedFS: chrislusf/seaweedfs, weed
+# server -s3. CAS (If-None-Match/If-Match) proven vs 4.59.
+#   docker compose up --build
+# Optional Docker-socket profile (nestd can start containers):
+#   docker compose --profile docker-sock up --build
+services:
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.59
+    entrypoint: /bin/sh
+    command: >-
+      -c "printf '{\"identities\":[{\"name\":\"nestd\",\"credentials\":[{\"accessKey\":\"%s\",\"secretKey\":\"%s\"}],\"actions\":[\"Admin\",\"Read\",\"Write\",\"List\",\"Tagging\"]}]}'
+      \"$${NESTD_BUCKET_ACCESS:-nestd}\" \"$${NESTD_BUCKET_SECRET:-nestd-secret-change-me}\" > /tmp/s3.json &&
+      exec weed server -dir=/data -ip.bind=0.0.0.0 -filer -s3
+      -s3.ip.bind=0.0.0.0 -s3.port=8333 -s3.config=/tmp/s3.json"
+    environment:
+      NESTD_BUCKET_ACCESS: ${NESTD_BUCKET_ACCESS:-nestd}
+      NESTD_BUCKET_SECRET: ${NESTD_BUCKET_SECRET:-nestd-secret-change-me}
+    ports:
+      - "8333:8333"
+    volumes:
+      - seaweedfs-data:/data
+
+  nestd:
+    build: .
+    image: nestd:1.0.0
+    depends_on:
+      - seaweedfs
+    environment:
+      NESTD_STORE_BACKEND: bucket
+      NESTD_BUCKET_ENDPOINT: http://seaweedfs:8333
+      NESTD_BUCKET: ${NESTD_BUCKET:-nestd}
+      NESTD_BUCKET_ACCESS: ${NESTD_BUCKET_ACCESS:-nestd}
+      NESTD_BUCKET_SECRET: ${NESTD_BUCKET_SECRET:-nestd-secret-change-me}
+      NESTD_BUCKET_REGION: us-east-1
+      NESTD_HTTP_PORT: "8787"
+      NESTD_WS_PORT: "8788"
+    ports:
+      - "8787:8787"
+      - "8788:8788"
+    volumes:
+      - nestd-data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  nestd-docker:
+    build: .
+    image: nestd:1.0.0
+    profiles: ["docker-sock"]
+    depends_on:
+      - seaweedfs
+    environment:
+      NESTD_STORE_BACKEND: bucket
+      NESTD_BUCKET_ENDPOINT: http://seaweedfs:8333
+      NESTD_BUCKET: ${NESTD_BUCKET:-nestd}
+      NESTD_BUCKET_ACCESS: ${NESTD_BUCKET_ACCESS:-nestd}
+      NESTD_BUCKET_SECRET: ${NESTD_BUCKET_SECRET:-nestd-secret-change-me}
+      NESTD_BUCKET_REGION: us-east-1
+      DOCKER_HOST: unix:///var/run/docker.sock
+    ports:
+      - "8789:8787"
+    volumes:
+      - nestd-data:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock
+
+volumes:
+  seaweedfs-data:
+  nestd-data:

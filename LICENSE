@@ -1,0 +1,6 @@
+Apache License 2.0 placeholder.
+Copyright BlackLoverTech.
+Full text: https://www.apache.org/licenses/LICENSE-2.0
+Clean-room implementation: concepts learned from public distributed-systems
+practice; no third-party source copied. Third-party components used at
+runtime (SQLite, Docker, SeaweedFS) keep their own licenses.

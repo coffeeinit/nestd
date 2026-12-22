@@ -1,0 +1,40 @@
+%% nestd escript entry (single-file archive, beams embedded).
+%% version/diagnose handled here without starting the full app
+%% (fast, no ports); every other command delegates to
+%% nestd_cli:main/1. Build: make escript -> bin/nestd.
+-module(nestd).
+-export([main/1]).
+
+main(["version"]) ->
+    io:format("nestd ~s~n", [version()]),
+    halt(0);
+main(["--version"]) -> main(["version"]);
+main(["diagnose"]) ->
+    io:format("nestd ~s~n", [version()]),
+    io:format("platform: ubuntu/linux arch: ~s otp: ~s~n",
+              [erlang:system_info(system_architecture),
+               erlang:system_info(otp_release)]),
+    io:format("docker socket: ~s available: ~p~n",
+              [nestd_docker:default_socket(), nestd_docker:available()]),
+    io:format("features: ~p~n", [nestd_features:all()]),
+    io:format("sqlite3 binary: ~p~n", [os:find_executable("sqlite3")]),
+    StoreDir = os:getenv("NESTD_STORE_DIR", "data"),
+    application:set_env(nestd, store_dir, StoreDir),
+    %% unique_integer repeats across VM restarts; add wall time
+    %% so repeated diagnose runs never collide on the probe key.
+    Key = "probe/local-" ++
+          integer_to_list(erlang:system_time(microsecond)) ++ "-" ++
+          integer_to_list(erlang:unique_integer([positive])),
+    {ok, 1} = nestd_store:put_cas(Key, a, none),
+    Cas = nestd_store:put_cas(Key, b, none),
+    io:format("local CAS probe: ~p (expect conflict)~n", [Cas]),
+    halt(0);
+main(Args) ->
+    nestd_cli:main(Args).
+
+version() ->
+    _ = application:load(nestd),
+    case application:get_key(nestd, vsn) of
+        {ok, Vsn} -> Vsn;
+        undefined -> "unknown"
+    end.

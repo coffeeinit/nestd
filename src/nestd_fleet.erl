@@ -1,0 +1,413 @@
+%% Fleet fleet coordination over the store (bucket in fleet mode,
+%% local store single-host). Bucket/store CAS + epoch is authority;
+%% Erlang distribution is transport only, never ownership.
+%% Node lease: nodes/<node>/lease {node, expires_ms, ttl_ms}, renew
+%% at ttl/3. Lease lost (CAS conflict on renew) = self-fence: stop
+%% accepting and exit {shutdown, self_fenced}; supervisor restarts.
+%% Cell ownership: cells/<class>/<id>/own {node, epoch, expires_ms}.
+%%
+%% Store backend (v0.5 slice B): app env store_backend = local
+%% (default, nestd_store directory CAS) | bucket (nestd_bucket_store
+%% conditional PUTs). Install from nestd.yml-shaped config with
+%% apply_config/1 (store_backend: bucket + bucket_endpoint/bucket/
+%% bucket_access/bucket_secret[/bucket_region], parsed by
+%% nestd_config:store_backend_config/1) or directly with
+%% configure_backend/1. Every lease/ownership/state read+CAS below
+%% goes through s_get/s_put_cas/s_put, so bucket mode makes the
+%% bucket the ownership authority and the output-gate proof
+%% (gate_opts/4, write_state_proven/5) a bucket re-read. CAS
+%% versions are opaque: integer locally, ETag string in bucket
+%% mode; callers only hand them back. Ambiguous bucket results
+%% ({error, ambiguous, _}: timeout/5xx) propagate typed, never
+%% blind-retried into a second claim.
+-module(nestd_fleet).
+-behaviour(gen_server).
+-export([start_link/0, start_link/1, accepting/0, lease_status/0,
+         claim_cell/3, claim_cell/4, claim_cell_ttl/4, owner/2, owner/3,
+         release_cell/3,
+         acquire_lease/2, renew_lease/2, force_expire_lease/1,
+         force_expire_cell/2, node_id/0,
+         write_state_guarded/4, read_state_guarded/2,
+         state_key/3,
+         backend/0, configure_backend/1, apply_config/1,
+         diagnose_backend/0, gate_opts/4, write_state_proven/5]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
+
+node_id() -> application:get_env(nestd, node_id, "node1").
+now_ms() -> erlang:system_time(millisecond).
+
+%% --- backend selection -------------------------------------------
+%% backend() -> local | {bucket, Cfg}
+backend() ->
+    case application:get_env(nestd, store_backend, local) of
+        bucket -> {bucket, application:get_env(nestd, bucket_cfg, #{})};
+        _ -> local
+    end.
+
+%% configure_backend(local | {bucket, Cfg}) -> {ok, Backend} | {error,_}
+%% Validates before installing; a bad config changes nothing.
+configure_backend(local) ->
+    application:set_env(nestd, store_backend, local, [{persistent, true}]),
+    {ok, local};
+configure_backend({bucket, Cfg}) ->
+    case validate_bucket_cfg(Cfg) of
+        {ok, Norm} ->
+            application:set_env(nestd, store_backend, bucket,
+                                [{persistent, true}]),
+            application:set_env(nestd, bucket_cfg, Norm,
+                                [{persistent, true}]),
+            {ok, {bucket, Norm}};
+        {error, _} = E -> E
+    end;
+configure_backend(Other) -> {error, {invalid_store_backend, Other}}.
+
+validate_bucket_cfg(Cfg) when is_map(Cfg) ->
+    Required = [endpoint, bucket, access, secret],
+    Norm = maps:from_list(
+             [{K, to_list(maps:get(K, Cfg, ""))} || K <- Required] ++
+             [{region, to_list(maps:get(region, Cfg, "us-east-1"))}]),
+    Missing = [K || K <- Required, maps:get(K, Norm) =:= ""],
+    case Missing of
+        [] -> {ok, Norm};
+        _ -> {error, {missing_bucket_config, Missing}}
+    end;
+validate_bucket_cfg(_) -> {error, {missing_bucket_config, not_a_map}}.
+
+to_list(V) when is_list(V) -> V;
+to_list(V) when is_binary(V) -> binary_to_list(V);
+to_list(_) -> "".
+
+%% apply_config(CfgMap) -> {ok, Backend} | {error, _}
+%% CfgMap is nestd.yml-shaped (string keys/values, e.g. from
+%% nestd_config:load_strict/1). Also installs store_dir/node_id
+%% when present. On error the previous backend stays installed.
+apply_config(Cfg) when is_map(Cfg) ->
+    case nestd_config:store_backend_config(Cfg) of
+        {ok, Backend} ->
+            case configure_backend(Backend) of
+                {ok, _} = Ok ->
+                    maybe_set_env(store_dir, maps:get("store_dir", Cfg, none)),
+                    maybe_set_env(node_id, maps:get("node_id", Cfg, none)),
+                    Ok;
+                {error, _} = E -> E
+            end;
+        {error, _} = E -> E
+    end;
+apply_config(_) -> {error, {invalid_config, not_a_map}}.
+
+maybe_set_env(_Key, none) -> ok;
+maybe_set_env(_Key, "") -> ok;
+maybe_set_env(Key, Value) ->
+    application:set_env(nestd, Key, Value, [{persistent, true}]), ok.
+
+%% Probe the installed backend's conditional-write contract.
+%% -> {ok, local_cas_honoured | conditional_writes_honoured} | {error,_}
+diagnose_backend() ->
+    case backend() of
+        {bucket, Cfg} -> nestd_bucket_store:diagnose(Cfg);
+        local ->
+            Key = "probe/nestd-fleet-diagnose-" ++
+                  integer_to_list(erlang:unique_integer([positive])),
+            R1 = s_put_cas(Key, #{probe => 1}, none),
+            R2 = s_put_cas(Key, #{probe => 2}, none),
+            _ = nestd_store:delete(Key),
+            case {R1, R2} of
+                {{ok, _}, {error, conflict}} -> {ok, local_cas_honoured};
+                _ -> {error, {conditional_writes_not_honoured, R1, R2}}
+            end
+    end.
+
+%% --- backend store dispatch --------------------------------------
+%% s_get(Key) -> {ok, Version, Value} | not_found | {error, _}
+%% s_put_cas(Key, Value, none | Version)
+%%   -> {ok, NewVersion} | {error, conflict} | {error, _}
+%% Version is opaque (integer local, ETag string bucket).
+s_get(Key) ->
+    case backend() of
+        local -> nestd_store:get(Key);
+        {bucket, Cfg} ->
+            case validate_bucket_cfg(Cfg) of
+                {ok, Norm} -> nestd_bucket_store:get(Norm, Key);
+                {error, _} = E -> E
+            end
+    end.
+
+s_put_cas(Key, Value, Expected) ->
+    case backend() of
+        local -> nestd_store:put_cas(Key, Value, Expected);
+        {bucket, Cfg} ->
+            case {validate_bucket_cfg(Cfg), Expected} of
+                {{ok, Norm}, none} ->
+                    nestd_bucket_store:put_cas(Norm, Key, Value, none);
+                {{ok, Norm}, ETag} when is_list(ETag) ->
+                    nestd_bucket_store:put_cas(Norm, Key, Value,
+                                               {etag, ETag});
+                {{ok, _}, Other} ->
+                    {error, {invalid_cas_version, Other}};
+                {{error, _} = E, _} -> E
+            end
+    end.
+
+%% Unconditional put with the same semantics as nestd_store:put/2.
+%% Bucket mode is read+CAS with bounded retry on conflict;
+%% ambiguous results propagate (caller reconciles).
+s_put(Key, Value) -> s_put(Key, Value, 5).
+s_put(_Key, _Value, 0) -> {error, conflict};
+s_put(Key, Value, Attempts) ->
+    case backend() of
+        local -> nestd_store:put(Key, Value);
+        {bucket, _} ->
+            Expected = case s_get(Key) of
+                           not_found -> {ok, none};
+                           {ok, Ver, _} -> {ok, Ver};
+                           {error, _} = E -> E
+                       end,
+            case Expected of
+                {error, _} = Err -> Err;
+                {ok, Exp} ->
+                    case s_put_cas(Key, Value, Exp) of
+                        {error, conflict} ->
+                            s_put(Key, Value, Attempts - 1);
+                        Other -> Other
+                    end
+            end
+    end.
+
+start_link() -> start_link(#{}).
+start_link(Opts) -> gen_server:start_link({local, ?MODULE}, ?MODULE, Opts, []).
+accepting() -> gen_server:call(?MODULE, accepting).
+lease_status() -> gen_server:call(?MODULE, lease_status).
+
+init(Opts) ->
+    Node = maps:get(node, Opts, node_id()),
+    Ttl = maps:get(ttl_ms, Opts, application:get_env(nestd, lease_ttl_ms, 10000)),
+    case acquire_lease(Node, Ttl) of
+        {ok, Ver} ->
+            erlang:send_after(max(10, Ttl div 3), self(), renew),
+            {ok, #{node => Node, ttl => Ttl, version => Ver, fenced => false}};
+        {error, Reason} ->
+            {ok, #{node => Node, ttl => Ttl, version => none,
+                   fenced => true, reason => Reason}}
+    end.
+
+handle_call(accepting, _From, S) -> {reply, not maps:get(fenced, S), S};
+handle_call(lease_status, _From, S) ->
+    {reply, maps:with([node, ttl, version, fenced], S), S};
+handle_call(_, _From, S) -> {reply, ok, S}.
+handle_cast(_, S) -> {noreply, S}.
+handle_info(renew, S = #{node := Node, ttl := Ttl, version := Ver}) ->
+    case renew_lease(Node, Ttl) of
+        {ok, Ver2} when Ver2 =/= Ver ->
+            erlang:send_after(max(10, Ttl div 3), self(), renew),
+            {noreply, S#{version := Ver2}};
+        {ok, Ver2} ->
+            erlang:send_after(max(10, Ttl div 3), self(), renew),
+            {noreply, S#{version := Ver2}};
+        {error, _} ->
+            %% Self-fence: lease lost, another node may own our cells.
+            {stop, {shutdown, self_fenced}, S#{fenced := true}}
+    end;
+handle_info(_, S) -> {noreply, S}.
+
+lease_key(Node) -> "nodes/" ++ Node ++ "/lease".
+
+acquire_lease(Node, Ttl) ->
+    Now = now_ms(),
+    Rec = #{node => Node, expires_ms => Now + Ttl, ttl_ms => Ttl},
+    case s_get(lease_key(Node)) of
+        not_found -> s_put_cas(lease_key(Node), Rec, none);
+        {ok, Ver, #{expires_ms := Exp}} when Exp =< Now ->
+            s_put_cas(lease_key(Node), Rec, Ver);
+        {ok, Ver, #{node := Node}} ->
+            s_put_cas(lease_key(Node), Rec, Ver);
+        {ok, _Ver, _Other} -> {error, lease_held};
+        {error, _} = E -> E
+    end.
+
+%% Renew only succeeds if record still ours and not taken over.
+renew_lease(Node, Ttl) ->
+    case s_get(lease_key(Node)) of
+        {ok, Ver, #{node := Node}} ->
+            Rec = #{node => Node, expires_ms => now_ms() + Ttl, ttl_ms => Ttl},
+            s_put_cas(lease_key(Node), Rec, Ver);
+        {error, _} = E -> E;
+        _ -> {error, lease_lost}
+    end.
+
+force_expire_lease(Node) ->
+    case s_get(lease_key(Node)) of
+        {ok, Ver, Rec} ->
+            s_put_cas(lease_key(Node), Rec#{expires_ms := 0}, Ver);
+        not_found -> {error, not_found};
+        {error, _} = E -> E
+    end.
+
+own_key(Class, Id) -> "cells/" ++ Class ++ "/" ++ Id ++ "/own".
+own_key(App, Class, Id) ->
+    "apps/" ++ App ++ "/cells/" ++ Class ++ "/" ++ Id ++ "/own".
+
+claim_cell(Class, Id, Node) -> claim(own_key(Class, Id), Node, 10000).
+claim_cell(App, Class, Id, Node) -> claim(own_key(App, Class, Id), Node, 10000).
+%% Short-TTL claim (fault-injection tests, fast takeover drills).
+claim_cell_ttl(Class, Id, Node, TtlMs) ->
+    claim(own_key(Class, Id), Node, TtlMs).
+
+%% Exactly one winner: CAS on version, epoch increments on takeover,
+%% never resets. Same-node reclaim renews, epoch unchanged.
+%% Conflict retries are bounded; ambiguous backend errors surface.
+claim(Key, Node, Ttl) -> claim(Key, Node, Ttl, 10).
+claim(_Key, _Node, _Ttl, 0) -> {error, conflict};
+claim(Key, Node, Ttl, Attempts) ->
+    Now = now_ms(),
+    case s_get(Key) of
+        not_found ->
+            Rec = #{node => Node, epoch => 1, expires_ms => Now + Ttl},
+            case s_put_cas(Key, Rec, none) of
+                {ok, _} -> {ok, 1};
+                {error, conflict} -> claim(Key, Node, Ttl, Attempts - 1);
+                {error, _} = E -> E
+            end;
+        {ok, Ver, #{node := Node, epoch := Epoch}} ->
+            Rec = #{node => Node, epoch => Epoch, expires_ms => Now + Ttl},
+            case s_put_cas(Key, Rec, Ver) of
+                {ok, _} -> {ok, Epoch};
+                {error, conflict} -> claim(Key, Node, Ttl, Attempts - 1);
+                {error, _} = E -> E
+            end;
+        {ok, Ver, #{epoch := Epoch, expires_ms := Exp}} when Exp =< Now ->
+            Rec = #{node => Node, epoch => Epoch + 1, expires_ms => Now + Ttl},
+            case s_put_cas(Key, Rec, Ver) of
+                {ok, _} -> {ok, Epoch + 1};
+                {error, conflict} -> {error, conflict};
+                {error, _} = E -> E
+            end;
+        {ok, _Ver, #{node := Other, epoch := Epoch}} ->
+            {error, {owned_by, Other, Epoch}};
+        {error, _} = E -> E
+    end.
+
+owner(Class, Id) -> owner_key(own_key(Class, Id)).
+owner(App, Class, Id) -> owner_key(own_key(App, Class, Id)).
+owner_key(Key) ->
+    case s_get(Key) of
+        {ok, _Ver, Rec} -> {ok, Rec};
+        not_found -> not_found;
+        {error, _} = E -> E
+    end.
+
+release_cell(Class, Id, Node) ->
+    Key = own_key(Class, Id),
+    case s_get(Key) of
+        {ok, Ver, Rec = #{node := Node}} ->
+            case s_put_cas(Key, Rec#{expires_ms := 0}, Ver) of
+                {ok, _} -> ok;
+                {error, _} = E -> E
+            end;
+        {ok, _, #{node := Other}} -> {error, {owned_by, Other}};
+        not_found -> ok;
+        {error, _} = E -> E
+    end.
+
+force_expire_cell(Class, Id) ->
+    Key = own_key(Class, Id),
+    case s_get(Key) of
+        {ok, Ver, Rec} -> s_put_cas(Key, Rec#{expires_ms := 0}, Ver);
+        not_found -> {error, not_found};
+        {error, _} = E -> E
+    end.
+
+%% --- Stale-owner fencing for cell state writes ---
+%% State lives under an epoch-prefixed key, so even a writer that
+%% races a takeover can only dirty its own epoch's partition;
+%% readers follow the current owner epoch. The guard rejects any
+%% epoch that is not exactly the current owner epoch (stale <
+%% current, or a forged/future > current), and re-checks after
+%% the write so a takeover mid-write is reported, not hidden.
+
+state_key(Class, Id, Epoch) ->
+    "cells/" ++ Class ++ "/" ++ Id ++ "/epoch-" ++
+    integer_to_list(Epoch) ++ "/state".
+
+%% write_state_guarded(Class, Id, Epoch, Data)
+%%   -> {ok, Key} | {error, no_owner}
+%%    | {error, {stale_epoch, Epoch, CurrentEpoch}}
+%%    | {error, {unknown_epoch, Epoch, CurrentEpoch}}
+%%    | {error, BackendReason}
+write_state_guarded(Class, Id, Epoch, Data) ->
+    case owner(Class, Id) of
+        not_found -> {error, no_owner};
+        {error, _} = E -> E;
+        {ok, #{epoch := Current}} when Epoch < Current ->
+            {error, {stale_epoch, Epoch, Current}};
+        {ok, #{epoch := Current}} when Epoch > Current ->
+            {error, {unknown_epoch, Epoch, Current}};
+        {ok, #{epoch := Epoch}} ->
+            Key = state_key(Class, Id, Epoch),
+            case s_put(Key, Data) of
+                {ok, _Ver} ->
+                    case owner(Class, Id) of
+                        {ok, #{epoch := Epoch}} -> {ok, Key};
+                        {ok, #{epoch := Current}} ->
+                            {error, {stale_epoch, Epoch, Current}};
+                        not_found -> {error, no_owner};
+                        {error, _} = E -> E
+                    end;
+                {error, _} = E -> E
+            end
+    end.
+
+%% read_state_guarded(Class, Id)
+%%   -> {ok, CurrentEpoch, Data} | not_found | {error, no_owner}
+%%    | {error, BackendReason}
+read_state_guarded(Class, Id) ->
+    case owner(Class, Id) of
+        not_found -> {error, no_owner};
+        {error, _} = E -> E;
+        {ok, #{epoch := Epoch}} ->
+            case s_get(state_key(Class, Id, Epoch)) of
+                {ok, _Ver, Data} -> {ok, Epoch, Data};
+                not_found -> not_found;
+                {error, _} = E -> E
+            end
+    end.
+
+%% --- Output-gate proof over the installed backend -----------------
+%% gate_opts/4 builds nestd_gate proven options whose proof is a
+%% backend re-read of the epoch state key (bucket GET in bucket
+%% mode) requiring the exact Data, and whose ownership check is a
+%% backend re-read of the owner record requiring Epoch. Feed to
+%% nestd_gate:submit_proven/3 or release_after_proven/2.
+gate_opts(Class, Id, Epoch, Data) ->
+    #{epoch => Epoch,
+      proof => fun() ->
+                   case s_get(state_key(Class, Id, Epoch)) of
+                       {ok, _Ver, Data} ->
+                           {ok, {state_durable, backend_kind()}};
+                       {ok, _Ver, Other} ->
+                           {error, {state_mismatch, Other}};
+                       not_found -> {error, state_not_durable};
+                       {error, _} = E -> E
+                   end
+               end,
+      ownership => fun() ->
+                       case owner(Class, Id) of
+                           {ok, #{epoch := Current}} -> {ok, Current};
+                           not_found -> {error, no_owner};
+                           {error, _} = E -> E
+                       end
+                   end}.
+
+backend_kind() ->
+    case backend() of local -> local; {bucket, _} -> bucket end.
+
+%% write_state_proven(Class, Id, Epoch, Data, Reply)
+%% Guarded write, then the reply is released only after the gate
+%% proof + ownership re-read pass on the installed backend.
+%% -> {ok, Reply} | {error, Reason} (reply never released on error)
+write_state_proven(Class, Id, Epoch, Data, Reply) ->
+    case write_state_guarded(Class, Id, Epoch, Data) of
+        {ok, _Key} ->
+            nestd_gate:release_after_proven(
+              Reply, gate_opts(Class, Id, Epoch, Data));
+        {error, _} = E -> E
+    end.

@@ -1,0 +1,77 @@
+name: release
+
+# Tag push (v1.0.0) -> test -> escript -> zip + sha256 -> GitHub Release.
+# Ubuntu only, OTP 25 (locked scope, parity p86).
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: release ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "25"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check tag matches app version
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VSN="$(sed -n 's/.*{vsn, "\([^"]*\)"}.*/\1/p' src/nestd.app.src)"
+          echo "tag=$TAG app_vsn=$VSN"
+          test "$TAG" = "$VSN"
+
+      - name: make test
+        run: make test
+
+      - name: make parity
+        run: make parity
+
+      - name: Build escript
+        run: |
+          make escript
+          ./bin/nestd version
+          ./bin/nestd diagnose
+
+      - name: Package zip + sha256
+        run: |
+          make clean
+          cd ..
+          zip -r "nestd-${GITHUB_REF_NAME}.zip" nestd \
+            -x "nestd/.git/*" "nestd/ebin/*" "nestd/data/*"
+          sha256sum "nestd-${GITHUB_REF_NAME}.zip" \
+            > "nestd-${GITHUB_REF_NAME}.zip.sha256"
+          ls -lh "nestd-${GITHUB_REF_NAME}.zip"*
+          cat "nestd-${GITHUB_REF_NAME}.zip.sha256"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: nestd ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            ../nestd-${{ github.ref_name }}.zip
+            ../nestd-${{ github.ref_name }}.zip.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

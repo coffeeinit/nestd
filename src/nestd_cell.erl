@@ -1,0 +1,251 @@
+%% One gen_statem per resident cell. Dormant/inactive = no process;
+%% state persisted in store. Default app: cells/<class>/<id>/state;
+%% other apps: apps/<app>/cells/<class>/<id>/state.
+%%
+%% Constructor rerun: a per-class activation callback registered with
+%% register_constructor/2,3 (or app env `cell_constructors` =
+%% #{Class => Spec} / #{{App, Class} => Spec}) runs on EVERY
+%% activation, including re-activation after shed/idle. Persisted
+%% state is loaded first and preserved; the constructor sees it and
+%% may return a replacement state. The activation count is kept in
+%% the persisted state (`activations`) and observable via get_state
+%% and activation_count/1,3; the constructor cannot reset it.
+%%
+%% Constructor spec:
+%%   fun(Context) -> ok | {ok, NewState} | {error, Reason}
+%%   fun(() -> ok | {ok, NewState} | {error, Reason})
+%%   Module (atom) exporting init_cell/1 (or constructor/1) with the
+%%     fun/1 contract above.
+%% Context: #{app, class, id, state, activation} where state is the
+%% preserved state (activations already incremented) and activation
+%% is the new activation number. A constructor error/crash fails the
+%% activation ({error, {constructor_failed, _}} from start_link);
+%% the cell never comes up half-initialised.
+-module(nestd_cell).
+-behaviour(gen_statem).
+-export([start_link/2, start_link/3, message/2, get_state/1, set_alarm/2,
+         shed/1, register_constructor/2, register_constructor/3,
+         unregister_constructor/1, unregister_constructor/2,
+         constructor/1, constructor/2,
+         activation_count/1, activation_count/3]).
+-export([callback_mode/0, init/1, handle_event/4, terminate/3,
+         code_change/4]).
+
+start_link(Class, Id) -> start_link("default", Class, Id).
+start_link(App, Class, Id) ->
+    gen_statem:start_link(?MODULE, {norm(App), norm(Class), norm(Id)}, []).
+message(Pid, Msg) -> gen_statem:call(Pid, {message, Msg}).
+get_state(Pid) -> gen_statem:call(Pid, get_state).
+set_alarm(Pid, Ms) -> gen_statem:cast(Pid, {set_alarm, Ms}).
+shed(Pid) -> gen_statem:cast(Pid, shed).
+
+%% ---- constructor registry (persistent_term: survives shed, no
+%% extra supervised process needed) ------------------------------------
+
+register_constructor(Class, Spec) ->
+    register_constructor("default", Class, Spec).
+register_constructor(App, Class, Spec) ->
+    case validate_constructor(Spec) of
+        ok ->
+            persistent_term:put(ctor_key(norm(App), norm(Class)), Spec),
+            ok;
+        {error, _} = E -> E
+    end.
+
+unregister_constructor(Class) -> unregister_constructor("default", Class).
+unregister_constructor(App, Class) ->
+    persistent_term:erase(ctor_key(norm(App), norm(Class))),
+    ok.
+
+constructor(Class) -> constructor("default", Class).
+constructor(App, Class) ->
+    case lookup_constructor(norm(App), norm(Class)) of
+        none -> {error, {constructor_not_found, norm(Class)}};
+        Spec -> {ok, Spec}
+    end.
+
+ctor_key(App, Class) -> {?MODULE, constructor, App, Class}.
+
+lookup_constructor(App, Class) ->
+    case persistent_term:get(ctor_key(App, Class), none) of
+        none ->
+            Env = application:get_env(nestd, cell_constructors, #{}),
+            case Env of
+                M when is_map(M) ->
+                    case maps:get({App, Class}, M, none) of
+                        none -> maps:get(Class, M, none);
+                        Spec -> Spec
+                    end;
+                _ -> none
+            end;
+        Spec -> Spec
+    end.
+
+validate_constructor(F) when is_function(F, 0); is_function(F, 1) -> ok;
+validate_constructor(M) when is_atom(M) ->
+    case code:ensure_loaded(M) of
+        {module, M} ->
+            case erlang:function_exported(M, init_cell, 1) orelse
+                 erlang:function_exported(M, constructor, 1) of
+                true -> ok;
+                false -> {error, {invalid_constructor,
+                                  {module_missing_init_cell, M}}}
+            end;
+        {error, R} -> {error, {invalid_constructor, {module_not_loaded, M, R}}}
+    end;
+validate_constructor(Other) -> {error, {invalid_constructor, Other}}.
+
+run_constructor(none, Context) -> {ok, maps:get(state, Context)};
+run_constructor(Spec, Context) ->
+    Result = try
+                 case Spec of
+                     F when is_function(F, 1) -> F(Context);
+                     F when is_function(F, 0) -> F();
+                     M when is_atom(M) ->
+                         case erlang:function_exported(M, init_cell, 1) of
+                             true -> M:init_cell(Context);
+                             false -> M:constructor(Context)
+                         end
+                 end
+             catch C:R -> {error, {crashed, C, R}}
+             end,
+    State = maps:get(state, Context),
+    case Result of
+        ok -> {ok, State};
+        {ok, NewState} when is_map(NewState) ->
+            %% Constructor may reshape state but not reset the
+            %% activation count or drop the core keys.
+            {ok, normalize(NewState#{activations :=
+                                     maps:get(activations, State)})};
+        {error, Reason} -> {error, Reason};
+        Other -> {error, {bad_constructor_result, Other}}
+    end.
+
+%% Activation count of a resident cell (pid), or of the persisted
+%% state for App/Class/Id without activating it (0 if never run).
+activation_count(Pid) when is_pid(Pid) ->
+    gen_statem:call(Pid, activation_count).
+activation_count(App, Class, Id) ->
+    S = load_state(norm(App), norm(Class), norm(Id)),
+    {ok, maps:get(activations, S, 0)}.
+
+callback_mode() -> handle_event_function.
+
+key("default", C, I) -> "cells/" ++ C ++ "/" ++ I ++ "/state";
+key(App, C, I) -> "apps/" ++ App ++ "/cells/" ++ C ++ "/" ++ I ++ "/state".
+
+init({App, Class, Id}) ->
+    Loaded = normalize(load_state(App, Class, Id)),
+    Activation = maps:get(activations, Loaded, 0) + 1,
+    State0 = Loaded#{activations := Activation},
+    Context = #{app => App, class => Class, id => Id,
+                state => State0, activation => Activation},
+    Spec = lookup_constructor(App, Class),
+    case run_constructor(Spec, Context) of
+        {ok, State} ->
+            Idle = application:get_env(nestd, idle_ms, 60000),
+            D = #{app => App, class => Class, id => Id,
+                  state => State, idle => Idle},
+            %% Persist immediately so the activation (and any
+            %% constructor state change) is durable even if the
+            %% cell is shed before its first message.
+            persist(D),
+            {ok, resident, D, [{state_timeout, Idle, idle}]};
+        {error, Reason} ->
+            {stop, {constructor_failed, Class, Id, Reason}}
+    end.
+
+normalize(S) when is_map(S) ->
+    S#{count => maps:get(count, S, 0),
+       messages => maps:get(messages, S, []),
+       inbox => maps:get(inbox, S, []),
+       activations => maps:get(activations, S, 0)};
+normalize(_) -> #{count => 0, messages => [], inbox => [],
+                  activations => 0}.
+
+handle_event({call, From}, {message, Msg}, resident, D = #{state := S}) ->
+    S2 = S#{count := maps:get(count, S) + 1,
+            messages := maps:get(messages, S) ++ [Msg],
+            inbox := maps:get(inbox, S) ++ [Msg]},
+    D2 = D#{state := S2}, persist(D2),
+    catch nestd_telemetry:inc(cell_messages),
+    {keep_state, D2, [{reply, From, {ok, S2}},
+                      {state_timeout, maps:get(idle, D), idle}]};
+handle_event({call, From}, get_state, resident, D) ->
+    {keep_state, D, [{reply, From, {ok, maps:get(state, D)}},
+                     {state_timeout, maps:get(idle, D), idle}]};
+handle_event({call, From}, activation_count, resident, D) ->
+    {keep_state, D,
+     [{reply, From, {ok, maps:get(activations, maps:get(state, D), 0)}},
+      {state_timeout, maps:get(idle, D), idle}]};
+handle_event(cast, {set_alarm, Ms}, resident, D) ->
+    erlang:send_after(Ms, self(), alarm_fire),
+    {keep_state, D, [{state_timeout, maps:get(idle, D) + Ms, idle}]};
+handle_event(cast, shed, resident, D) ->
+    persist(D), {stop, normal};
+handle_event(info, alarm_fire, resident, D = #{state := S}) ->
+    S2 = S#{messages := maps:get(messages, S) ++ [<<"alarm">>]},
+    D2 = D#{state := S2}, persist(D2),
+    {keep_state, D2, [{state_timeout, maps:get(idle, D), idle}]};
+handle_event(state_timeout, idle, resident, D) ->
+    persist(D), {stop, normal};
+handle_event(_, _, _, D) -> {keep_state, D}.
+
+%% State backend: app env cell_state_backend = term (default,
+%% store file) | sqlite (nestd_cell_state, term fallback when
+%% sqlite3 is absent). SQLite file: <store_dir>/cell-state.db.
+load_state(App, Class, Id) ->
+    Default = #{count => 0, messages => [], inbox => [], activations => 0},
+    case application:get_env(nestd, cell_state_backend, term) of
+        sqlite ->
+            case nestd_cell_state:load(sqlite_path(),
+                                         key(App, Class, Id)) of
+                {ok, S, _Backend} -> S;
+                _ -> Default
+            end;
+        _ ->
+            case nestd_store:get(key(App, Class, Id)) of
+                {ok, _V, S} -> S;
+                not_found -> Default
+            end
+    end.
+
+sqlite_path() -> filename:join(nestd_store:dir(), "cell-state.db").
+
+persist(#{app := A, class := C, id := I, state := S}) ->
+    case application:get_env(nestd, cell_state_backend, term) of
+        sqlite ->
+            {ok, _Backend} = nestd_cell_state:save(sqlite_path(),
+                                                     key(A, C, I), S),
+            ok;
+        _ ->
+            nestd_store:put(key(A, C, I), S), ok
+    end.
+
+norm(B) when is_binary(B) -> binary_to_list(B);
+norm(A) when is_atom(A) -> atom_to_list(A);
+norm(L) when is_list(L) -> L.
+
+%% Hot upgrade: migrate older state/data shapes in place.
+%% Fills defaults for keys added after the old version and
+%% stamps data version 2; unknown keys are preserved.
+code_change(_OldVsn, StateName, D, _Extra) when is_map(D) ->
+    S = normalize(maps:get(state, D, #{})),
+    D2 = D#{app => maps:get(app, D, "default"),
+            class => maps:get(class, D, "default"),
+            id => maps:get(id, D, "default"),
+            state => S,
+            idle => maps:get(idle, D,
+                             application:get_env(nestd, idle_ms, 60000)),
+            version => 2},
+    {ok, StateName, D2};
+code_change(_OldVsn, StateName, D, _Extra) ->
+    {ok, StateName, D}.
+
+terminate(_Reason, _State, D) when is_map(D) ->
+    case maps:is_key(state, D) of
+        true -> persist(D);
+        false -> ok
+    end,
+    ok;
+terminate(_Reason, _State, _D) -> ok.

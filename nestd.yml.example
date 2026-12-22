@@ -1,0 +1,32 @@
+# Nestd config (Ubuntu + Docker only)
+http_port: 8787
+ws_port: 8788
+store_dir: data
+idle_ms: 60000
+lease_ttl_ms: 10000
+assets_dir: assets
+node_id: node1
+# Bucket fleet mode (SeaweedFS via docker-compose.yml)
+# store_backend: bucket
+# bucket_endpoint: http://seaweedfs:8333
+# bucket: nestd
+# bucket_access: nestd
+# bucket_secret: nestd-secret-change-me
+# bucket_region: us-east-1
+# Container backend: docker (default) | podman | fake (tests)
+container_backend: docker
+# docker_socket: /var/run/docker.sock
+# Feature flags: on|off each, disabled = typed error / not started.
+# Env override: NESTD_FEATURE_<NAME>=off
+features:
+  pg: on
+  dist: on
+  supervision: on
+  hot_upgrade: on
+  cache: on
+  telemetry: on
+  backpressure: on
+  breaker: on
+  ratelimit: on
+  tracing: on
+  container: on

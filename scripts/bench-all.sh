@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Benchmark everything, instead of timing cmds by hand:
+#   bash scripts/bench-all.sh
+# Runs `make bench` (core table -> BENCHMARK.md), then times each
+# CLI command + HTTP endpoint (median of BENCH_RUNS, default 3;
+# state-changing one-shot cmds run once), plus Docker/SeaweedFS when
+# available. Writes BENCHMARK-CMDS.md and prints the table.
+set -u
+cd "$(dirname "$0")/.."
+
+RUNS="${BENCH_RUNS:-3}"
+PORT="${NESTD_TEST_PORT:-18787}"
+WS_PORT=$((PORT + 1))
+CLI_PORT=$((PORT + 10))
+TMP="$(mktemp -d)"
+OUT="BENCHMARK-CMDS.md"
+DEV_PID=""
+
+cleanup() {
+  [ -n "$DEV_PID" ] && kill "$DEV_PID" 2>/dev/null
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+echo "== make bench (core) =="
+if ! make bench >"$TMP/bench.log" 2>&1; then
+  cat "$TMP/bench.log"; echo "FAIL make bench"; exit 1
+fi
+tail -20 "$TMP/bench.log"
+
+# Isolated store for per-command timing (after core bench, so
+# bench data does not inflate backup/restore timings).
+export NESTD_STORE_DIR="$TMP/data"
+: > "$TMP/empty.yml"
+export NESTD_CONFIG="$TMP/empty.yml"
+
+if [ "${NESTD_SKIP_BUILD:-0}" != "1" ]; then
+  make escript >"$TMP/build.log" 2>&1 || { cat "$TMP/build.log"; exit 1; }
+fi
+
+env NESTD_HTTP_PORT=$PORT NESTD_WS_PORT=$WS_PORT \
+  ./bin/nestd dev >"$TMP/dev.log" 2>&1 &
+DEV_PID=$!
+for _ in $(seq 1 50); do
+  curl -sf -m 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
+  sleep 0.2
+done
+
+cli() {
+  local p=$CLI_PORT; CLI_PORT=$((CLI_PORT + 2))
+  env NESTD_HTTP_PORT=$p NESTD_WS_PORT=$((p + 1)) ./bin/nestd "$@"
+}
+cli_daemon() {
+  env NESTD_HTTP_PORT=$PORT NESTD_WS_PORT=$WS_PORT ./bin/nestd "$@"
+}
+
+ROWS=""
+# bench_cmd <label> <runs> <cmd...>
+bench_cmd() {
+  local label="$1" runs="$2"; shift 2
+  local times="" i start end rc=0 median status
+  for i in $(seq 1 "$runs"); do
+    start=$(date +%s%3N)
+    "$@" >/dev/null 2>&1; rc=$?
+    end=$(date +%s%3N)
+    times="$times $((end - start))"
+  done
+  median=$(printf '%s\n' $times | sort -n | \
+           awk -v n="$runs" 'NR==int((n+1)/2){print}')
+  [ $rc -eq 0 ] && status=ok || status="rc=$rc"
+  printf '%-28s median %6s ms  runs=%s %s\n' "$label" "$median" "$runs" "$status"
+  ROWS="${ROWS}| $label | $median | $runs | $status |
+"
+}
+skip_row() {
+  printf '%-28s SKIP (%s)\n' "$1" "$2"
+  ROWS="${ROWS}| $1 | - | 0 | skip: $2 |
+"
+}
+
+echo "== per-command latency (median of $RUNS) =="
+bench_cmd "help"          "$RUNS" cli help
+bench_cmd "version"       "$RUNS" cli version
+bench_cmd "diagnose"      "$RUNS" cli diagnose
+bench_cmd "alarms"        "$RUNS" cli alarms
+bench_cmd "http health"   "$RUNS" curl -sf -m 5 "http://127.0.0.1:$PORT/health"
+bench_cmd "http metrics"  "$RUNS" curl -sf -m 5 "http://127.0.0.1:$PORT/metrics"
+bench_cmd "http cell message" "$RUNS" curl -sf -m 5 -X POST \
+  "http://127.0.0.1:$PORT/cell/agent/bench/message" -d '{"message":"hi"}'
+bench_cmd "http cell state" "$RUNS" curl -sf -m 5 \
+  "http://127.0.0.1:$PORT/cell/agent/bench/state"
+bench_cmd "cell send"     "$RUNS" cli_daemon cell send agent bench hello
+bench_cmd "cell list"     "$RUNS" cli_daemon cell list
+bench_cmd "cell inspect"  "$RUNS" cli_daemon cell inspect agent bench
+bench_cmd "logs"          "$RUNS" cli logs agent bench
+mkdir -p "$TMP/app"; printf 'http_port: %s\n' "$PORT" > "$TMP/app/nestd.yml"
+bench_cmd "deploy <dir> gen1" 1 cli deploy "$TMP/app"
+bench_cmd "deploy <dir> gen2" 1 cli deploy "$TMP/app"
+bench_cmd "deploy current" "$RUNS" cli deploy current
+bench_cmd "deploy list"   "$RUNS" cli deploy list
+bench_cmd "deploy rollback" 1 cli deploy rollback
+bench_cmd "deploy prune"  1 cli deploy prune 1
+bench_cmd "kv put"        "$RUNS" cli kv put bench key value
+bench_cmd "kv get"        "$RUNS" cli kv get bench key
+bench_cmd "kv list"       "$RUNS" cli kv list bench
+bench_cmd "kv delete"     1 cli kv delete bench key
+bench_cmd "queue push"    "$RUNS" cli queue push benchq msg
+bench_cmd "queue pull"    "$RUNS" cli queue pull benchq
+bench_cmd "queue ack"     1 cli queue ack benchq 1
+bench_cmd "queue nack"    1 cli queue nack benchq 2
+bench_cmd "queue dlq"     "$RUNS" cli queue dlq benchq
+bench_cmd "sql create-table" 1 cli sql create-table benchdb t
+bench_cmd "sql insert"    "$RUNS" cli sql insert benchdb t '{"name":"x"}'
+bench_cmd "sql select"    "$RUNS" cli sql select benchdb t
+bench_cmd "sql tables"    "$RUNS" cli sql tables benchdb
+bench_cmd "object put"    "$RUNS" cli object put benchb key text
+bench_cmd "object get"    "$RUNS" cli object get benchb key
+bench_cmd "object head"   "$RUNS" cli object head benchb key
+bench_cmd "object list"   "$RUNS" cli object list benchb
+bench_cmd "object delete" 1 cli object delete benchb key
+bench_cmd "backup"        1 cli backup "$TMP/backup.snap"
+bench_cmd "backup restore" 1 cli backup restore "$TMP/backup.snap" "$TMP/restored"
+bench_cmd "cell delete"   1 cli cell delete agent bench
+bench_cmd "cell gc --dry-run" "$RUNS" cli cell gc --dry-run
+
+echo "== docker / seaweedfs (if available) =="
+if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+  bench_cmd "docker info" "$RUNS" docker info
+  if docker image inspect alpine >/dev/null 2>&1; then
+    bench_cmd "docker run alpine echo" "$RUNS" \
+      docker run --rm alpine echo nestd-bench
+  else
+    skip_row "docker run alpine echo" "alpine image not present"
+  fi
+else
+  skip_row "docker" "daemon not available"
+fi
+if curl -s -m 2 "http://127.0.0.1:8333/" >/dev/null 2>&1; then
+  bench_cmd "seaweedfs s3 root" "$RUNS" \
+    curl -s -m 5 "http://127.0.0.1:8333/"
+else
+  skip_row "seaweedfs s3 root" "not reachable on :8333"
+fi
+
+{
+  echo "# Nestd per-command benchmark"
+  echo
+  echo "Host: $(uname -srm), OTP $(erl -noshell -eval 'io:format("~s",[erlang:system_info(otp_release)]),halt().' 2>/dev/null), date $(date -u +%FT%TZ)."
+  echo "CLI timings include Erlang VM + app startup per invocation"
+  echo "(each standalone cmd starts its own app); HTTP timings are"
+  echo "against the running daemon. Core table: BENCHMARK.md."
+  echo
+  echo "| command | median ms | runs | status |"
+  echo "|---|---:|---:|---|"
+  printf '%s' "$ROWS"
+} > "$OUT"
+echo "wrote $OUT"
+cat "$OUT"

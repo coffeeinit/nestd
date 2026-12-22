@@ -1,8 +1,11 @@
 # Nestd 1.0.0 - Ubuntu 24.04 + Erlang/OTP from apt.
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
+# Build deps: make+erlang (Makefile compile/escript), curl (healthcheck),
+# sqlite3/nodejs/python3 (cell SQL + JS/Python workers), ca-certificates (TLS).
+# sh/sed/cp/mkdir/tee are in the ubuntu base image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      erlang curl ca-certificates sqlite3 nodejs python3 \
+      make erlang curl ca-certificates sqlite3 nodejs python3 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY src ./src

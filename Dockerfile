@@ -2,7 +2,7 @@
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      erlang curl ca-certificates sqlite3 nodejs python3 \
+      erlang make curl ca-certificates sqlite3 nodejs python3 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY src ./src

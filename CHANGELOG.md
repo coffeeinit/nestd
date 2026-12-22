@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.3.1 (2026-12-22) — separate subsystem suite
+
+- `scripts/test-separate.sh`: 20 subsystems, fresh process/store/
+  ports each, scale/stress/restart/corrupt; SeaweedFS SKIP-not-PASS
+  without endpoint. Wired into prod-check.
+- Fixes found by it across cell/KV/queue/SQL/objects/workflow/
+  cron/pubsub/RPC/WS/HTTP/deploy/backup/container/fleet/config/
+  secrets/CLI/assets/multiapp/agent/workers/store/LTX/snap.
+- README rewritten: clean-room celld-idea reimplementation,
+  features, why Erlang, per-subsystem CLI/HTTP examples, prod
+  deploy, honest limits.
+
 ## 1.3.0 (2026-12-22) — production-final
 
 - Queue per-delivery ack/nack tokens (stale/foreign rejected,

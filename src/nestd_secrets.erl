@@ -19,34 +19,84 @@
 key() -> "secrets/state".
 
 put(Name, Value) ->
-    case key_material() of
-        empty -> {error, empty_secret_key};
+    case {valid_name(Name), valid_value(Value), key_material()} of
+        {false, _, _} -> {error, {invalid_secret_name, Name}};
+        {_, false, _} -> {error, invalid_secret_value};
+        {_, _, empty} -> {error, empty_secret_key};
         _ ->
             update(fun(M) ->
                 case maps:get(Name, M, none) of
-                    none -> {M#{Name => entry(Name, Value, 1, none)}, {ok, 1}};
-                    #{version := V} = Old ->
-                        {M#{Name := entry(Name, Value, V + 1, Old)},
-                         {ok, V + 1}}
+                    none ->
+                        {M#{Name => entry(Name, Value, 1, none)},
+                         {ok, 1}};
+                    Old ->
+                        case valid_entry(Old) of
+                            true ->
+                                V = maps:get(version, Old),
+                                {M#{Name :=
+                                        entry(Name, Value, V + 1,
+                                              Old)},
+                                 {ok, V + 1}};
+                            false ->
+                                {M, {error,
+                                     {corrupt_secret_entry, Name}}}
+                        end
                 end
             end)
     end.
+valid_name(Name) when is_binary(Name) ->
+    byte_size(Name) > 0 andalso byte_size(Name) =< 256 andalso
+    binary:match(Name, <<0>>) =:= nomatch;
+valid_name(Name) when is_list(Name) ->
+    Name =/= "" andalso length(Name) =< 256 andalso
+    lists:all(fun(C) -> is_integer(C) andalso C > 0 andalso
+                        C < 256 end, Name);
+valid_name(_) -> false.
+valid_value(Value) when is_binary(Value) -> true;
+valid_value(Value) when is_list(Value) ->
+    lists:all(fun(C) -> is_integer(C) andalso C >= 0 andalso
+                        C < 256 end, Value);
+valid_value(_) -> false.
+%% Entry shape: version, stored value tuple, previous chain.
+valid_entry(#{version := V, value := Stored} = E)
+  when is_integer(V), V > 0 ->
+    valid_stored(Stored) andalso
+    case maps:get(previous, E, none) of
+        none -> true;
+        Prev -> valid_entry(Prev)
+    end;
+valid_entry(_) -> false.
+valid_stored({plain, Bin}) -> is_binary(Bin);
+valid_stored({aes_gcm, IV, Tag, Cipher}) ->
+    is_binary(IV) andalso is_binary(Tag) andalso is_binary(Cipher);
+valid_stored(_) -> false.
 %% diagnose() -> #{encrypted, count, entries, legacy_aad}
 %% (never values; legacy_aad counts current+previous entries
 %% still on the pre-binding AAD, 0 when no key is configured).
 diagnose() ->
-    #{encrypted => key_material() =/= none andalso
-                   key_material() =/= empty,
-      count => length(list()),
-      entries => list(),
-      legacy_aad => legacy_count()}.
+    case list() of
+        {error, _} = E -> E;
+        Entries ->
+            #{encrypted => key_material() =/= none andalso
+                           key_material() =/= empty,
+              count => length(Entries),
+              entries => Entries,
+              legacy_aad => legacy_count()}
+    end.
 
 legacy_count() ->
     case key_material() of
         none -> 0;
         empty -> 0;
-        _ -> lists:sum([legacy_in_entry(Name, E) ||
-                           {Name, E} <- maps:to_list(load())])
+        _ ->
+            case load() of
+                {ok, M} ->
+                    lists:sum(
+                      [legacy_in_entry(Name, E)
+                       || {Name, E} <- maps:to_list(M),
+                          valid_entry(E)]);
+                {error, _} -> 0
+            end
     end.
 legacy_in_entry(Name, E) ->
     Cur = is_legacy(Name, maps:get(version, E), maps:get(value, E)),
@@ -83,25 +133,35 @@ migrate_legacy() ->
         none -> {error, secret_key_not_configured};
         empty -> {error, empty_secret_key};
         _ ->
-            Names = maps:keys(load()),
-            Results = [migrate_entry(Name) || Name <- Names],
-            case [E || {error, _} = E <- Results] of
-                [E | _] -> E;
-                [] -> {ok, lists:sum([N || {ok, N} <- Results])}
+            case load() of
+                {error, _} = E -> E;
+                {ok, M} -> migrate_all(maps:keys(M))
             end
+    end.
+migrate_all(Names) ->
+    Results = [migrate_entry(Name) || Name <- Names],
+    case [E || {error, _} = E <- Results] of
+        [E | _] -> E;
+        [] -> {ok, lists:sum([N || {ok, N} <- Results])}
     end.
 migrate_entry(Name) ->
     update(fun(M) ->
         case maps:get(Name, M, none) of
             none -> {M, {ok, 0}};
             E ->
-                {E2, N} = migrate_slots(Name, E),
-                case N of
-                    0 -> {M, {ok, 0}};
-                    _ -> {M#{Name := E2}, {ok, N}}
+                case valid_entry(E) of
+                    false ->
+                        {M, {error, {corrupt_secret_entry, Name}}};
+                    true -> migrate_valid_entry(Name, M, E)
                 end
         end
     end).
+migrate_valid_entry(Name, M, E) ->
+    {E2, N} = migrate_slots(Name, E),
+    case N of
+        0 -> {M, {ok, 0}};
+        _ -> {M#{Name := E2}, {ok, N}}
+    end.
 migrate_slots(Name, E) ->
     {Cur, N1} = migrate_slot(Name, maps:get(version, E),
                              maps:get(value, E)),
@@ -125,6 +185,7 @@ rotate(Name, NewValue) -> put(Name, NewValue).
 %% get(Name) -> {ok, Value, Version} | not_found
 get(Name) ->
     case entry_of(Name) of
+        {error, _} = Err -> Err;
         none -> not_found;
         E -> case decrypt2(Name, maps:get(version, E),
                            maps:get(value, E)) of
@@ -138,6 +199,7 @@ get(Name) ->
 
 get_previous(Name) ->
     case entry_of(Name) of
+        {error, _} = Err -> Err;
         #{previous := Prev} when Prev =/= none ->
             case decrypt2(Name, maps:get(version, Prev),
                           maps:get(value, Prev)) of
@@ -175,17 +237,34 @@ expire_previous(Name) ->
     update(fun(M) ->
         case maps:get(Name, M, none) of
             none -> {M, {error, not_found}};
-            E -> {M#{Name := E#{previous := none}}, ok}
+            E ->
+                case valid_entry(E) of
+                    true -> {M#{Name := E#{previous := none}}, ok};
+                    false ->
+                        {M, {error, {corrupt_secret_entry, Name}}}
+                end
         end
     end).
 
 delete(Name) ->
     update(fun(M) -> {maps:remove(Name, M), ok} end).
 
-%% list() -> [{Name, Version, Encrypted}] -- never values.
+%% list() -> [{Name, Version, Encrypted}] | {error, _}
+%% Never values. Corrupt state/entry is a typed error.
 list() ->
-    [{Name, maps:get(version, E), maps:get(encrypted, E, false)}
-     || {Name, E} <- lists:sort(maps:to_list(load()))].
+    case load() of
+        {error, _} = E -> E;
+        {ok, M} ->
+            Entries = lists:sort(maps:to_list(M)),
+            case [Name || {Name, E} <- Entries,
+                          not valid_entry(E)] of
+                [Name | _] -> {error, {corrupt_secret_entry, Name}};
+                [] ->
+                    [{Name, maps:get(version, E),
+                      maps:get(encrypted, E, false)}
+                     || {Name, E} <- Entries]
+            end
+    end.
 
 entry(Name, Value, Version, Previous) ->
     #{value => encrypt(Name, Version, Value), version => Version,
@@ -193,27 +272,60 @@ entry(Name, Value, Version, Previous) ->
       encrypted => key_material() =/= none,
       rotated_at_ms => erlang:system_time(millisecond)}.
 
-entry_of(Name) -> maps:get(Name, load(), none).
+entry_of(Name) ->
+    case load() of
+        {error, _} = E -> E;
+        {ok, M} ->
+            case maps:get(Name, M, none) of
+                none -> none;
+                E ->
+                    case valid_entry(E) of
+                        true -> E;
+                        false ->
+                            {error, {corrupt_secret_entry, Name}}
+                    end
+            end
+    end.
+%% load() -> {ok, Map} | {error, _}: corrupt state (garbage
+%% bytes or wrong shape) is typed, never a badmap crash, and
+%% update/1 below never overwrites it.
 load() ->
     case nestd_store:get(key()) of
-        {ok, _V, M} -> M;
-        not_found -> #{}
+        {ok, _V, M} when is_map(M) -> {ok, M};
+        {ok, _V, _Other} -> {error, {corrupt, key()}};
+        not_found -> {ok, #{}};
+        {error, _} = E -> E
     end.
 
-update(Fun) -> update(Fun, 50).
+update(Fun) -> update(Fun, 200).
 update(_Fun, 0) -> {error, contention};
 update(Fun, Tries) ->
-    {Expected, M} = case nestd_store:get(key()) of
-                        {ok, V, Map} -> {V, Map};
-                        not_found -> {none, #{}}
-                    end,
-    {M2, Result} = Fun(M),
-    case M2 =:= M of
-        true -> Result;
-        false ->
-            case nestd_store:put_cas(key(), M2, Expected) of
-                {ok, _} -> Result;
-                {error, conflict} -> update(Fun, Tries - 1)
+    case nestd_store:get(key()) of
+        {error, _} = E -> E;
+        Result ->
+            {Expected, M} = case Result of
+                                {ok, V, Map} when is_map(Map) ->
+                                    {V, Map};
+                                {ok, _V, _Other} ->
+                                    {corrupt, corrupt};
+                                not_found -> {none, #{}}
+                            end,
+            case Expected of
+                corrupt -> {error, {corrupt, key()}};
+                _ ->
+                    {M2, Outcome} = Fun(M),
+                    case M2 =:= M of
+                        true -> Outcome;
+                        false ->
+                            case nestd_store:put_cas(
+                                   key(), M2, Expected) of
+                                {ok, _} -> Outcome;
+                                {error, conflict} ->
+                                    timer:sleep(rand:uniform(10)),
+                                    update(Fun, Tries - 1);
+                                {error, _} = E -> E
+                            end
+                    end
             end
     end.
 

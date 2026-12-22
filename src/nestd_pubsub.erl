@@ -5,7 +5,15 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
-subscribe(Topic) -> pg:join(nestd_pubsub_scope, {topic, Topic}, self()), ok.
+%% Idempotent: a duplicate subscribe must not duplicate the
+%% pid in presence or double-deliver every publish. Only the
+%% subscribing pid itself can join itself, so check-then-join
+%% here cannot race another joiner for the same pid.
+subscribe(Topic) ->
+    case lists:member(self(), presence(Topic)) of
+        true -> ok;
+        false -> pg:join(nestd_pubsub_scope, {topic, Topic}, self()), ok
+    end.
 unsubscribe(Topic) -> pg:leave(nestd_pubsub_scope, {topic, Topic}, self()), ok.
 publish(Topic, Msg) ->
     Members = pg:get_members(nestd_pubsub_scope, {topic, Topic}),

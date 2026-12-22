@@ -83,8 +83,8 @@ uniq() ->
 
 ebin_dir() ->
     case code:which(?MODULE) of
-        Path when is_list(Path) -> filename:dirname(Path);
-        _ -> "ebin"
+        Path when is_list(Path) -> filename:absname(filename:dirname(Path));
+        _ -> filename:absname("ebin")
     end.
 
 %% --- peer lifecycle ------------------------------------------------

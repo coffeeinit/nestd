@@ -24,7 +24,7 @@ run_turn_stream(Config, Class, Id, Prompt, Callback) ->
                          {ok, MockReply} = model_reply(Config, Prompt),
                          [Callback({chunk, C})
                           || C <- chunks(MockReply,
-                                         maps:get(chunk_size, Config, 8))],
+                                         chunk_size(Config))],
                          {ok, MockReply};
                      _ -> model_reply_stream(Config, Prompt, Callback)
                  end,
@@ -47,6 +47,12 @@ with_budget(Config, Class, Id, Prompt, Fun) ->
         false ->
             {ok, _} = nestd_router:send(Class, Id, Prompt),
             Fun()
+    end.
+
+chunk_size(Config) ->
+    case maps:get(chunk_size, Config, 8) of
+        N when is_integer(N), N > 0 -> N;
+        _ -> 8
     end.
 
 chunks(Bin, Size) -> chunks(Bin, Size, []).
@@ -116,7 +122,9 @@ stream_loop(ReqId, Callback, Buf, Acc) ->
 
 %% parse_sse(Bin) -> {[DeltaBin], RestBin}: consumes complete
 %% "data: {...}\n\n" events; [DONE] and non-delta events skipped.
-parse_sse(Bin) -> parse_sse(Bin, []).
+parse_sse(Bin) ->
+    parse_sse(binary:replace(Bin, <<"\r\n">>, <<"\n">>, [global]),
+              []).
 parse_sse(Bin, Acc) ->
     case binary:split(Bin, <<"\n\n">>) of
         [Event, Rest] ->

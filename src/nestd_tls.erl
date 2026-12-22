@@ -109,7 +109,8 @@ init({Port, CertFile, KeyFile}) ->
             Opts = [binary, {active, false}, {reuseaddr, true},
                     {ip, nestd_http:bind_ip()},
                     {certfile, CertFile}, {keyfile, KeyFile},
-                    {versions, ['tlsv1.2', 'tlsv1.3']}],
+                    {versions, ['tlsv1.2', 'tlsv1.3']},
+                    {backlog, 1024}],
             case ssl:listen(Port, Opts) of
                 {error, R} -> {stop, {tls_listen_failed, R}};
                 {ok, Listen} ->
@@ -144,8 +145,23 @@ handle_conn(Sock) ->
             case recv_request(SslSock, <<>>, Deadline) of
                 {ok, Method, Path, Headers, Body} ->
                     catch nestd_telemetry:inc(https_requests),
+                    %% Same typed-error contract as plain HTTP:
+                    %% a route exception is a JSON 400/500, never
+                    %% a crashed connection with an empty reply.
                     {Code, CType, Resp} =
-                        nestd_http:route(Method, Path, Headers, Body),
+                        try nestd_http:route(Method, Path, Headers,
+                                             Body) of
+                            {C, T, R} when is_integer(C),
+                                           is_binary(R) -> {C, T, R};
+                            _ -> {500, <<"application/json">>,
+                                  <<"{\"error\":\"internal\"}">>}
+                        catch throw:bad_json ->
+                                  {400, <<"application/json">>,
+                                   <<"{\"error\":\"invalid_json\"}">>};
+                              _:_ ->
+                                  {500, <<"application/json">>,
+                                   <<"{\"error\":\"internal\"}">>}
+                        end,
                     ssl:send(SslSock,
                              ["HTTP/1.1 ", integer_to_binary(Code), " ",
                               nestd_http:status_text(Code),
@@ -175,7 +191,7 @@ handle_conn(Sock) ->
 recv_request(Sock, Acc, Deadline) ->
     case binary:split(Acc, <<"\r\n\r\n">>) of
         [Head, Body] when byte_size(Head) =< 65536 ->
-            case content_length(Head) of
+            case nestd_http:content_length(Head) of
                 {error, bad_request} -> {error, bad_request};
                 Len -> recv_body(Sock, Head, Body, Len, Deadline)
             end;
@@ -192,18 +208,16 @@ recv_body(Sock, Head, Body, Len, Deadline) ->
            case byte_size(Body) >= Len of
                true ->
                    [Line | HeaderLines] = Lines,
-                   case binary:split(Line, <<" ">>, [global]) of
-                       [Method, Path, _Ver]
-                         when Method =/= <<>>, Path =/= <<>> ->
-                           case lists:any(
-                                  fun(L) -> byte_size(L) > 8192 end,
-                                  HeaderLines) of
-                               true -> {error, bad_request};
-                               false -> {ok, Method, Path,
-                                         parse_headers(HeaderLines),
-                                         binary:part(Body, 0, Len)}
-                           end;
-                       _ -> {error, bad_request}
+                   %% Identical strict grammar to plain HTTP
+                   %% (origin-form, HTTP/1.0|1.1, no obs-fold,
+                   %% no Transfer-Encoding, single Host): TLS
+                   %% must not be the laxer front door.
+                   case nestd_http:valid_request(Line, HeaderLines) of
+                       {ok, Method, Path} ->
+                           {ok, Method, Path,
+                            nestd_http:parse_headers(HeaderLines),
+                            binary:part(Body, 0, Len)};
+                       error -> {error, bad_request}
                    end;
                false ->
                    case recv_chunk(Sock, Deadline) of
@@ -227,31 +241,6 @@ recv_chunk(Sock, Deadline) ->
         true -> {error, timeout};
         false -> ssl:recv(Sock, 0, min(Remaining, 5000))
     end.
-parse_headers(Lines) ->
-    maps:from_list([{string:lowercase(string:trim(K)), string:trim(V)}
-                    || L <- Lines, [K, V] <- [binary:split(L, <<":">>)]]).
-content_length(Head) ->
-    Lines = binary:split(Head, <<"\r\n">>, [global]),
-    Matches = [L || L <- Lines,
-                    case binary:split(L, <<":">>) of
-                        [Name, _] ->
-                            string:lowercase(string:trim(Name)) =:=
-                                <<"content-length">>;
-                        _ -> false
-                    end],
-    case Matches of
-        [] -> 0;
-        [L] -> [_, V] = binary:split(L, <<":">>),
-               Vs = string:trim(V),
-               case (catch binary_to_integer(Vs)) of
-                   I when is_integer(I), I >= 0 ->
-                       case integer_to_binary(I) =:= Vs of
-                           true -> I; false -> {error, bad_request} end;
-                   _ -> {error, bad_request}
-               end;
-        _ -> {error, bad_request}
-    end.
-
 %% -> {ok, #{cert => Path, key => Path}} | {error, openssl_not_found}
 %%    | {error, {openssl_failed, Status, Output}}
 generate_self_signed(Dir) ->
@@ -264,7 +253,10 @@ generate_self_signed(Dir) ->
             Args = ["req", "-x509", "-newkey", "rsa:2048",
                     "-keyout", Key, "-out", Cert,
                     "-days", "365", "-nodes", "-subj", "/CN=localhost",
-                    "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"],
+                    "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                    %% CA:TRUE so clients can verify_peer against
+                    %% this self-signed cert as its own CA.
+                    "-addext", "basicConstraints=critical,CA:TRUE"],
             Port = open_port({spawn_executable, Openssl},
                              [{args, Args}, binary, exit_status,
                               stderr_to_stdout]),

@@ -31,22 +31,83 @@ dispatch(Name, Req, Timeout) ->
         undefined -> {error, {pool_not_started, Name}};
         _ ->
             {ok, Worker} = gen_server:call(Name, checkout),
+            %% Proxy process owns the worker reply: on timeout the
+            %% caller returns at once, the late reply lands in the
+            %% proxy (never the caller's mailbox), and the pool
+            %% load is only released when the worker really
+            %% finishes or dies.
+            Caller = self(),
             Ref = make_ref(),
-            Mon = erlang:monitor(process, Worker),
-            Worker ! {work, self(), Ref, Req},
-            receive
-                {Ref, Reply} ->
-                    erlang:demonitor(Mon, [flush]),
-                    gen_server:cast(Name, {done, Worker}),
-                    {ok, Reply};
-                {'DOWN', Mon, process, Worker, Reason} ->
-                    gen_server:cast(Name, {done, Worker}),
-                    {error, {worker_crashed, Reason}}
-            after Timeout ->
-                erlang:demonitor(Mon, [flush]),
-                gen_server:cast(Name, {done, Worker}),
-                {error, dispatch_timeout}
+            spawn(fun() -> dispatch_proxy(Caller, Ref, Name, Worker,
+                                          Req, Timeout) end),
+            receive {Ref, Result} -> Result end
+    end.
+
+dispatch_proxy(Caller, Ref, Name, Worker, Req, Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    dispatch_attempt(Caller, Ref, Name, Worker, Req, Deadline, 3).
+
+%% A request still queued behind a crashing handler never ran:
+%% the worker acks {started, Ref} before invoking the handler,
+%% so a DOWN before that ack is safe to retry on another worker.
+%% A DOWN after the ack is a real handler crash: typed error.
+dispatch_attempt(Caller, Ref, Name, Worker, Req, Deadline, Retries) ->
+    Mon = erlang:monitor(process, Worker),
+    Worker ! {work, self(), Ref, Req},
+    Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {started, Ref} ->
+            dispatch_started(Caller, Ref, Name, Worker, Mon, Deadline);
+        {Ref, Reply} ->
+            erlang:demonitor(Mon, [flush]),
+            gen_server:cast(Name, {done, Worker}),
+            Caller ! {Ref, {ok, Reply}};
+        {'DOWN', Mon, process, Worker, Reason} ->
+            gen_server:cast(Name, {done, Worker}),
+            case Retries > 0 andalso
+                 erlang:monotonic_time(millisecond) < Deadline of
+                true ->
+                    case catch gen_server:call(Name, checkout) of
+                        {ok, Next} ->
+                            dispatch_attempt(Caller, Ref, Name, Next,
+                                             Req, Deadline,
+                                             Retries - 1);
+                        _ -> Caller ! {Ref, {error,
+                                              {worker_crashed, Reason}}}
+                    end;
+                false ->
+                    Caller ! {Ref, {error, {worker_crashed, Reason}}}
             end
+    after Remaining ->
+        Caller ! {Ref, {error, dispatch_timeout}},
+        dispatch_swallow(Name, Worker, Mon, Ref)
+    end.
+
+dispatch_started(Caller, Ref, Name, Worker, Mon, Deadline) ->
+    Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {Ref, Reply} ->
+            erlang:demonitor(Mon, [flush]),
+            gen_server:cast(Name, {done, Worker}),
+            Caller ! {Ref, {ok, Reply}};
+        {'DOWN', Mon, process, Worker, Reason} ->
+            gen_server:cast(Name, {done, Worker}),
+            Caller ! {Ref, {error, {worker_crashed, Reason}}}
+    after Remaining ->
+        Caller ! {Ref, {error, dispatch_timeout}},
+        dispatch_swallow(Name, Worker, Mon, Ref)
+    end.
+
+%% After a timeout the proxy stays to absorb the late reply /
+%% started-ack and only then releases the pool load.
+dispatch_swallow(Name, Worker, Mon, Ref) ->
+    receive
+        {started, Ref} -> dispatch_swallow(Name, Worker, Mon, Ref);
+        {Ref, _LateReply} ->
+            erlang:demonitor(Mon, [flush]),
+            gen_server:cast(Name, {done, Worker});
+        {'DOWN', Mon, process, Worker, _Reason} ->
+            gen_server:cast(Name, {done, Worker})
     end.
 
 status(Name) ->
@@ -78,12 +139,26 @@ spawn_worker(Handler) ->
 worker_loop(Handler) ->
     receive
         {work, From, Ref, Req} ->
+            From ! {started, Ref},
             Reply = Handler(Req),
             From ! {Ref, Reply},
             worker_loop(Handler)
     end.
 
-handle_call(checkout, _From, S) ->
+handle_call(checkout, _From, S0) ->
+    %% Replace dead workers synchronously: a checkout racing a
+    %% crash must never hand out a dead pid (queued good work
+    %% would burn its retries on dead incarnations).
+    Handler = maps:get(handler, S0),
+    {Workers0, Dead} = lists:foldl(
+        fun({P, L}, {Acc, D}) ->
+            case is_process_alive(P) of
+                true -> {Acc ++ [{P, L}], D};
+                false -> {Acc ++ [{spawn_worker(Handler), 0}], D + 1}
+            end
+        end, {[], 0}, maps:get(workers, S0)),
+    S = S0#{workers := Workers0,
+            crashed := maps:get(crashed, S0) + Dead},
     {Pid, S2} = pick(S),
     Workers = [{P, case P of Pid -> L + 1; _ -> L end}
                || {P, L} <- maps:get(workers, S2)],

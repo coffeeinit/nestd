@@ -36,9 +36,15 @@
          put_binary/2, get_binary/1]).
 
 dir() ->
-    case application:get_env(nestd, store_dir, "data") of
-        B when is_binary(B) -> binary_to_list(B);
-        L -> L
+    Dir = case application:get_env(nestd, store_dir, "data") of
+              B when is_binary(B) -> binary_to_list(B);
+              L -> L
+          end,
+    %% A trailing slash breaks list/1 prefix matching (every
+    %% key silently vanished, SEP-A run_kv); normalise it away.
+    case Dir of
+        "/" -> "/";
+        _ -> string:trim(Dir, trailing, "/")
     end.
 
 %% Key validation: non-empty relative path, no "." / ".."
@@ -319,7 +325,7 @@ acquire(Lock, Token, Attempt, Deadline) ->
                     case erlang:monotonic_time(millisecond) >= Deadline of
                         true -> {error, timeout};
                         false ->
-                            Base = min(25, 1 bsl min(Attempt, 5)),
+                            Base = min(8, 1 bsl min(Attempt, 3)),
                             timer:sleep(Base + rand:uniform(Base)),
                             acquire(Lock, Token, Attempt + 1, Deadline)
                     end

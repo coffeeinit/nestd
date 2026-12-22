@@ -55,7 +55,16 @@ accept(Listen) ->
                       end,
             case Limited of
                 true -> conn_count(-1), gen_tcp:close(Sock);
-                false -> spawn(fun() ->
+                false -> WsPid = whereis(?MODULE),
+                         spawn(fun() ->
+                                   %% Conn processes are unlinked;
+                                   %% without a watcher they (and
+                                   %% their sockets) survive an app
+                                   %% stop / ws restart as orphans
+                                   %% still able to wake cells.
+                                   spawn(fun() -> watch_conn(WsPid,
+                                                             self(),
+                                                             Sock) end),
                                    try conn(Sock)
                                    after conn_count(-1) end
                                end)
@@ -63,6 +72,18 @@ accept(Listen) ->
             accept(Listen);
         {error, _} -> ok
     end.
+watch_conn(WsPid, ConnPid, Sock) when is_pid(WsPid) ->
+    erlang:monitor(process, WsPid),
+    erlang:monitor(process, ConnPid),
+    receive
+        {'DOWN', _, process, WsPid, _} ->
+            gen_tcp:close(Sock),
+            receive {'DOWN', _, process, ConnPid, _} -> ok
+                    after 5000 -> ok end;
+        {'DOWN', _, process, ConnPid, _} -> ok
+    end;
+watch_conn(_, _, _) -> ok.
+
 conn_count(Delta) ->
     case ets:info(nestd_ws_conns) of
         undefined -> try ets:new(nestd_ws_conns, [named_table, public])

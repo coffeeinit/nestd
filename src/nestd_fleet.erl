@@ -25,7 +25,8 @@
 -export([start_link/0, start_link/1, accepting/0, lease_status/0,
          claim_cell/3, claim_cell/4, claim_cell_ttl/4, owner/2, owner/3,
          release_cell/3,
-         acquire_lease/2, renew_lease/2, force_expire_lease/1,
+         acquire_lease/2, renew_lease/2, renew_lease/3,
+         force_expire_lease/1,
          force_expire_cell/2, node_id/0,
          write_state_guarded/4, read_state_guarded/2,
          write_state_guarded_app/5, read_state_guarded_app/3,
@@ -188,6 +189,10 @@ init(Opts) ->
             erlang:send_after(max(10, Ttl div 3), self(), renew),
             {ok, #{node => Node, ttl => Ttl, version => Ver, fenced => false}};
         {error, Reason} ->
+            %% Fenced at init is not terminal: retry acquiring
+            %% so the node recovers when the lease frees/expires
+            %% instead of staying fenced until a manual restart.
+            erlang:send_after(max(10, Ttl div 3), self(), renew),
             {ok, #{node => Node, ttl => Ttl, version => none,
                    fenced => true, reason => Reason}}
     end.
@@ -197,41 +202,102 @@ handle_call(lease_status, _From, S) ->
     {reply, maps:with([node, ttl, version, fenced], S), S};
 handle_call(_, _From, S) -> {reply, ok, S}.
 handle_cast(_, S) -> {noreply, S}.
-handle_info(renew, S = #{node := Node, ttl := Ttl, version := Ver}) ->
-    case renew_lease(Node, Ttl) of
-        {ok, Ver2} when Ver2 =/= Ver ->
-            erlang:send_after(max(10, Ttl div 3), self(), renew),
-            {noreply, S#{version := Ver2}};
+handle_info(renew, S = #{node := Node, ttl := Ttl,
+                          version := Ver, fenced := Fenced}) ->
+    %% Version-checked renew: if another incarnation of this
+    %% node id took the lease over, our version is stale and
+    %% we self-fence instead of renewing over the successor.
+    Result = case Fenced of
+                 true -> acquire_lease(Node, Ttl);
+                 false -> renew_lease(Node, Ttl, Ver)
+             end,
+    case Result of
         {ok, Ver2} ->
             erlang:send_after(max(10, Ttl div 3), self(), renew),
-            {noreply, S#{version := Ver2}};
-        {error, _} ->
+            {noreply, S#{version := Ver2, fenced := false,
+                         renew_retries => 0}};
+        {error, _} when Fenced ->
+            erlang:send_after(max(10, Ttl div 3), self(), renew),
+            {noreply, S};
+        {error, Reason} when Reason =:= lease_held;
+                              Reason =:= lease_lost;
+                              Reason =:= lease_expired;
+                              Reason =:= conflict ->
             %% Self-fence: lease lost, another node may own our cells.
-            {stop, {shutdown, self_fenced}, S#{fenced := true}}
+            {stop, {shutdown, self_fenced}, S#{fenced := true}};
+        {error, _Transient} ->
+            %% Store contention is not lease loss. Retry fast;
+            %% bounded by the lease TTL so a dead store still
+            %% fences us before a successor can safely take over.
+            Retries = maps:get(renew_retries, S, 0) + 1,
+            case Retries * 250 < Ttl of
+                true ->
+                    erlang:send_after(250, self(), renew),
+                    {noreply, S#{renew_retries => Retries}};
+                false ->
+                    {stop, {shutdown, self_fenced},
+                     S#{fenced := true}}
+            end
     end;
 handle_info(_, S) -> {noreply, S}.
 
 lease_key(Node) -> "nodes/" ++ Node ++ "/lease".
+
+valid_lease(#{node := Node, expires_ms := Exp})
+  when is_list(Node), is_integer(Exp) -> true;
+valid_lease(_) -> false.
+valid_owner(#{node := Node, epoch := Epoch, expires_ms := Exp})
+  when is_list(Node), is_integer(Epoch), Epoch > 0,
+       is_integer(Exp) -> true;
+valid_owner(_) -> false.
 
 acquire_lease(Node, Ttl) ->
     Now = now_ms(),
     Rec = #{node => Node, expires_ms => Now + Ttl, ttl_ms => Ttl},
     case s_get(lease_key(Node)) of
         not_found -> s_put_cas(lease_key(Node), Rec, none);
-        {ok, Ver, #{expires_ms := Exp}} when Exp =< Now ->
-            s_put_cas(lease_key(Node), Rec, Ver);
-        {ok, Ver, #{node := Node}} ->
-            s_put_cas(lease_key(Node), Rec, Ver);
-        {ok, _Ver, _Other} -> {error, lease_held};
+        {ok, Ver, Existing} ->
+            case valid_lease(Existing) of
+                false -> {error, {corrupt_lease, Node}};
+                true ->
+                    Exp = maps:get(expires_ms, Existing),
+                    Owner = maps:get(node, Existing),
+                    if Exp =< Now ->
+                           s_put_cas(lease_key(Node), Rec, Ver);
+                       Owner =:= Node ->
+                           s_put_cas(lease_key(Node), Rec, Ver);
+                       true -> {error, lease_held}
+                    end
+            end;
         {error, _} = E -> E
     end.
 
-%% Renew only succeeds if record still ours and not taken over.
-renew_lease(Node, Ttl) ->
+%% Renew only succeeds if the record is still ours, unexpired,
+%% and (renew_lease/3) still at the version we acquired: an
+%% expired lease is never resurrected by renew, and a successor
+%% incarnation of the same node id fences the old one.
+renew_lease(Node, Ttl) -> renew_lease(Node, Ttl, any).
+renew_lease(Node, Ttl, ExpectedVer) ->
+    Now = now_ms(),
     case s_get(lease_key(Node)) of
-        {ok, Ver, #{node := Node}} ->
-            Rec = #{node => Node, expires_ms => now_ms() + Ttl, ttl_ms => Ttl},
-            s_put_cas(lease_key(Node), Rec, Ver);
+        {ok, Ver, Existing} ->
+            case valid_lease(Existing) of
+                false -> {error, {corrupt_lease, Node}};
+                true ->
+                    Exp = maps:get(expires_ms, Existing),
+                    Owner = maps:get(node, Existing),
+                    if Owner =/= Node -> {error, lease_lost};
+                       Exp =< Now -> {error, lease_expired};
+                       ExpectedVer =/= any andalso
+                       ExpectedVer =/= Ver ->
+                           {error, lease_lost};
+                       true ->
+                           Rec = #{node => Node,
+                                   expires_ms => Now + Ttl,
+                                   ttl_ms => Ttl},
+                           s_put_cas(lease_key(Node), Rec, Ver)
+                    end
+            end;
         {error, _} = E -> E;
         _ -> {error, lease_lost}
     end.
@@ -239,7 +305,12 @@ renew_lease(Node, Ttl) ->
 force_expire_lease(Node) ->
     case s_get(lease_key(Node)) of
         {ok, Ver, Rec} ->
-            s_put_cas(lease_key(Node), Rec#{expires_ms := 0}, Ver);
+            case valid_lease(Rec) of
+                true ->
+                    s_put_cas(lease_key(Node),
+                              Rec#{expires_ms := 0}, Ver);
+                false -> {error, {corrupt_lease, Node}}
+            end;
         not_found -> {error, not_found};
         {error, _} = E -> E
     end.
@@ -271,8 +342,13 @@ renew_cell(App, Class, Id, Epoch) ->
                 {error, conflict} -> {error, ownership_lost};
                 {error, _} = E -> E
             end;
-        {ok, _, #{node := Other, epoch := Cur}} ->
-            {error, {owned_by, Other, Cur}};
+        {ok, _, Rec} ->
+            case valid_owner(Rec) of
+                true ->
+                    {error, {owned_by, maps:get(node, Rec),
+                             maps:get(epoch, Rec)}};
+                false -> {error, {corrupt_owner, Key}}
+            end;
         not_found -> {error, no_owner};
         {error, _} = E -> E
     end.
@@ -293,7 +369,7 @@ store_delete(Key) ->
 %% Exactly one winner: CAS on version, epoch increments on takeover,
 %% never resets. Same-node reclaim renews, epoch unchanged.
 %% Conflict retries are bounded; ambiguous backend errors surface.
-claim(Key, Node, Ttl) -> claim(Key, Node, Ttl, 10).
+claim(Key, Node, Ttl) -> claim(Key, Node, Ttl, 200).
 claim(_Key, _Node, _Ttl, 0) -> {error, conflict};
 claim(Key, Node, Ttl, Attempts) ->
     Now = now_ms(),
@@ -302,7 +378,7 @@ claim(Key, Node, Ttl, Attempts) ->
             Rec = #{node => Node, epoch => 1, expires_ms => Now + Ttl},
             case s_put_cas(Key, Rec, none) of
                 {ok, _} -> {ok, 1};
-                {error, conflict} -> claim(Key, Node, Ttl, Attempts - 1);
+                {error, conflict} -> claim_retry(Key, Node, Ttl, Attempts);
                 {error, _} = E -> E
             end;
         {ok, Ver, #{epoch := Epoch, expires_ms := Exp}} when Exp =< Now ->
@@ -311,26 +387,54 @@ claim(Key, Node, Ttl, Attempts) ->
             Rec = #{node => Node, epoch => Epoch + 1, expires_ms => Now + Ttl},
             case s_put_cas(Key, Rec, Ver) of
                 {ok, _} -> {ok, Epoch + 1};
-                {error, conflict} -> claim(Key, Node, Ttl, Attempts - 1);
+                {error, conflict} -> claim_retry(Key, Node, Ttl, Attempts);
+                {error, {store_lock_timeout, _}} ->
+                    claim_retry(Key, Node, Ttl, Attempts);
                 {error, _} = E -> E
             end;
-        {ok, Ver, #{node := Node, epoch := Epoch}} ->
-            Rec = #{node => Node, epoch => Epoch, expires_ms => Now + Ttl},
-            case s_put_cas(Key, Rec, Ver) of
-                {ok, _} -> {ok, Epoch};
-                {error, conflict} -> claim(Key, Node, Ttl, Attempts - 1);
-                {error, _} = E -> E
+        {ok, Ver, #{node := Node, epoch := Epoch,
+                    expires_ms := Exp}} ->
+            %% Already ours with plenty of TTL left: reclaim is
+            %% a read, not a CAS write. 500 same-node reclaims
+            %% must not serialise on the per-key lock (SEP-C).
+            case Exp > Now + Ttl div 2 of
+                true -> {ok, Epoch};
+                false ->
+                    Rec = #{node => Node, epoch => Epoch,
+                            expires_ms => Now + Ttl},
+                    case s_put_cas(Key, Rec, Ver) of
+                        {ok, _} -> {ok, Epoch};
+                        {error, conflict} ->
+                            claim_retry(Key, Node, Ttl, Attempts);
+                        {error, {store_lock_timeout, _}} ->
+                            claim_retry(Key, Node, Ttl, Attempts);
+                        {error, _} = E -> E
+                    end
             end;
-        {ok, _Ver, #{node := Other, epoch := Epoch}} ->
-            {error, {owned_by, Other, Epoch}};
+        {ok, _Ver, Rec} ->
+            case valid_owner(Rec) of
+                true ->
+                    {error, {owned_by, maps:get(node, Rec),
+                             maps:get(epoch, Rec)}};
+                false -> {error, {corrupt_owner, Key}}
+            end;
         {error, _} = E -> E
     end.
+%% Jittered retry: 500 claimants must not exhaust attempts or
+%% thundering-herd the per-key CAS lock in lockstep.
+claim_retry(Key, Node, Ttl, Attempts) ->
+    timer:sleep(rand:uniform(10)),
+    claim(Key, Node, Ttl, Attempts - 1).
 
 owner(Class, Id) -> owner_key(own_key(Class, Id)).
 owner(App, Class, Id) -> owner_key(own_key(App, Class, Id)).
 owner_key(Key) ->
     case s_get(Key) of
-        {ok, _Ver, Rec} -> {ok, Rec};
+        {ok, _Ver, Rec} ->
+            case valid_owner(Rec) of
+                true -> {ok, Rec};
+                false -> {error, {corrupt_owner, Key}}
+            end;
         not_found -> not_found;
         {error, _} = E -> E
     end.
@@ -338,12 +442,20 @@ owner_key(Key) ->
 release_cell(Class, Id, Node) ->
     Key = own_key(Class, Id),
     case s_get(Key) of
-        {ok, Ver, Rec = #{node := Node}} ->
-            case s_put_cas(Key, Rec#{expires_ms := 0}, Ver) of
-                {ok, _} -> ok;
-                {error, _} = E -> E
+        {ok, Ver, Rec} ->
+            case valid_owner(Rec) of
+                false -> {error, {corrupt_owner, Key}};
+                true ->
+                    case maps:get(node, Rec) of
+                        Node ->
+                            case s_put_cas(
+                                   Key, Rec#{expires_ms := 0}, Ver) of
+                                {ok, _} -> ok;
+                                {error, _} = E -> E
+                            end;
+                        Other -> {error, {owned_by, Other}}
+                    end
             end;
-        {ok, _, #{node := Other}} -> {error, {owned_by, Other}};
         not_found -> ok;
         {error, _} = E -> E
     end.
@@ -351,7 +463,11 @@ release_cell(Class, Id, Node) ->
 force_expire_cell(Class, Id) ->
     Key = own_key(Class, Id),
     case s_get(Key) of
-        {ok, Ver, Rec} -> s_put_cas(Key, Rec#{expires_ms := 0}, Ver);
+        {ok, Ver, Rec} ->
+            case valid_owner(Rec) of
+                true -> s_put_cas(Key, Rec#{expires_ms := 0}, Ver);
+                false -> {error, {corrupt_owner, Key}}
+            end;
         not_found -> {error, not_found};
         {error, _} = E -> E
     end.

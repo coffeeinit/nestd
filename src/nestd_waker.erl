@@ -14,11 +14,27 @@ start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 set_hint(_Class, _Id, AtMs, _Msg)
   when not is_integer(AtMs); AtMs < 0 ->
     {error, {invalid_alarm_ms, AtMs}};
+set_hint(Class, Id, _AtMs, _Msg)
+  when not is_list(Class); not is_list(Id);
+       Class =:= ""; Id =:= "" ->
+    {error, {invalid_alarm_target, {Class, Id}}};
 set_hint(Class, Id, AtMs, Msg) ->
+    case {lists:member($/, Class), lists:member($/, Id)} of
+        {false, false} -> set_hint_valid(Class, Id, AtMs, Msg);
+        _ -> {error, {invalid_alarm_target, {Class, Id}}}
+    end.
+set_hint_valid(Class, Id, AtMs, Msg) ->
     Rec = #{at_ms => AtMs, msg => Msg, fired => false,
             id => delivery_id(Class, Id, AtMs)},
     case put_cas_retry(key(Class, Id), Rec) of
-        {ok, _} -> index_add(key(Class, Id)), ok;
+        {ok, _} ->
+            index_add(key(Class, Id)),
+            %% Wake at the deadline, not only on the 1s scan tick
+            %% (tick phase made sub-second alarms flaky/late).
+            Delay = max(0, AtMs - erlang:system_time(millisecond)),
+            spawn(fun() -> timer:sleep(Delay),
+                           _ = (catch scan_now()), ok end),
+            ok;
         {error, _} = E -> E
     end.
 delete_hint(Class, Id) ->
@@ -26,7 +42,7 @@ delete_hint(Class, Id) ->
     index_remove(key(Class, Id)),
     ok.
 scan_now() -> gen_server:call(?MODULE, scan).
-hints() -> index_keys().
+hints() -> [K || K <- index_keys(), K =/= "alarms/index"].
 
 key(C, I) -> "alarms/" ++ C ++ "/" ++ I.
 delivery_id(C, I, AtMs) ->
@@ -49,6 +65,14 @@ index_update(_Fun, 0) -> ok;
 index_update(Fun, N) ->
     {Expected, Keys} = case nestd_fleet:store_get("alarms/index") of
                            {ok, V, Ks} when is_list(Ks) -> {V, Ks};
+                           {error, {corrupt, _}} ->
+                               %% Repair a corrupt index instead of
+                               %% CAS-conflicting against it forever
+                               %% (bucket mode has no list fallback,
+                               %% so a stuck index loses every hint).
+                               _ = nestd_fleet:store_delete(
+                                     "alarms/index"),
+                               {none, []};
                            _ -> {none, []}
                        end,
     New = Fun(Keys),

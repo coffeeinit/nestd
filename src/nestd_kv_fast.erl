@@ -83,20 +83,34 @@ expiry(0) -> infinity;
 expiry(TtlSec) -> erlang:system_time(millisecond) + TtlSec * 1000.
 
 put(Ns, K, V) -> put(Ns, K, V, 0).
-put(Ns, K, V, Ttl) ->
-    ets:insert(?TAB, {{Ns, K}, V, expiry(Ttl), dirty, gen()}), ok.
+put(Ns, K, V, Ttl) when is_integer(Ttl), Ttl >= 0 ->
+    ets:insert(?TAB, {{Ns, K}, V, expiry(Ttl), dirty, gen()}), ok;
+put(_Ns, _K, _V, Ttl) -> {error, {invalid_ttl, Ttl}}.
 
+%% Write-through: a durable-store error (e.g. corrupt entry)
+%% is returned typed and nothing is cached as clean.
 put_sync(Ns, K, V) -> put_sync(Ns, K, V, 0).
 put_sync(Ns, K, V, Ttl) ->
-    ok = nestd_kv:put(Ns, K, V, Ttl),
-    ets:insert(?TAB, {{Ns, K}, V, expiry(Ttl), clean, gen()}), ok.
+    case nestd_kv:put(Ns, K, V, Ttl) of
+        ok ->
+            ets:insert(?TAB, {{Ns, K}, V, expiry(Ttl), clean,
+                              gen()}), ok;
+        {error, _} = E -> E
+    end.
 
 %% put_many(Ns, [{K, V} | {K, V, TtlSec}]) -> ok (async, one
 %% ETS insert for the whole batch).
 put_many(Ns, Items) ->
-    ets:insert(?TAB, [{{Ns, K}, V, expiry(Ttl), dirty, gen()}
-                      || {K, V, Ttl} <- [norm(I) || I <- Items]]),
-    ok.
+    Norm = [norm(I) || I <- Items],
+    case [T || {_K, _V, T} <- Norm,
+               not (is_integer(T) andalso T >= 0)] of
+        [] ->
+            ets:insert(?TAB, [{{Ns, K}, V, expiry(Ttl), dirty,
+                               gen()}
+                              || {K, V, Ttl} <- Norm]),
+            ok;
+        [Bad | _] -> {error, {invalid_ttl, Bad}}
+    end.
 norm({K, V}) -> {K, V, 0};
 norm({K, V, Ttl}) -> {K, V, Ttl}.
 
@@ -123,7 +137,10 @@ fetch(Ns, K, Now) ->
                 true -> {ok, V};
                 false -> get(Ns, K)
             end;
-        not_found -> not_found
+        not_found -> not_found;
+        %% Corrupt durable entry: typed, never a case_clause
+        %% crash in the caller (SEP-A run_kv_fast).
+        {error, _} = E -> E
     end.
 
 %% get_many(Ns, [K]) -> [{K, {ok, V} | not_found}]
@@ -133,8 +150,19 @@ delete(Ns, K) ->
     %% Tombstone generation first: a flush that already read the
     %% dirty entry cannot resurrect it after this delete (flush
     %% re-checks generation before persisting, see flush/0).
-    ets:insert(?TAB, {{Ns, K}, tombstone, infinity, deleted, gen()}),
-    nestd_kv:delete(Ns, K).
+    Tomb = {{Ns, K}, tombstone, infinity, deleted, gen()},
+    ets:insert(?TAB, Tomb),
+    case nestd_kv:delete(Ns, K) of
+        ok -> ok;
+        {error, _} = E ->
+            %% Durable delete failed (e.g. corrupt): drop our
+            %% tombstone so get/2 surfaces the typed error
+            %% instead of masking it as not_found. A racing
+            %% flush still cannot resurrect over a corrupt
+            %% entry: nestd_kv:put rejects it typed.
+            ets:delete_object(?TAB, Tomb),
+            E
+    end.
 
 invalidate(Ns, K) ->
     [ets:delete_object(?TAB, E) || E <- ets:lookup(?TAB, {Ns, K})], ok.
@@ -151,12 +179,13 @@ flush() ->
     Now = erlang:system_time(millisecond),
     Dirty = ets:select(?TAB, [{{{'$1', '$2'}, '$3', '$4', dirty, '$5'},
                                [], [{{'$1', '$2', '$3', '$4', '$5'}}]}]),
-    Persisted = lists:foldl(
-        fun({Ns, K, V, Exp, Gen}, Acc) ->
+    {Persisted, Failed, FirstErr} = lists:foldl(
+        fun({Ns, K, V, Exp, Gen}, {OkN, FailN, First}) ->
             Entry = {{Ns, K}, V, Exp, dirty, Gen},
             case Exp =/= infinity andalso Exp =< Now of
                 true ->
-                    ets:delete_object(?TAB, Entry), Acc;
+                    ets:delete_object(?TAB, Entry),
+                    {OkN, FailN, First};
                 false ->
                     Ttl = case Exp of
                               infinity -> 0;
@@ -167,14 +196,31 @@ flush() ->
                     %% overwritten since the select).
                     case ets:lookup(?TAB, {Ns, K}) of
                         [Entry] ->
-                            ok = nestd_kv:put(Ns, K, V, Ttl),
-                            ets:delete_object(?TAB, Entry),
-                            Acc + 1;
-                        _ -> Acc
+                            case nestd_kv:put(Ns, K, V, Ttl) of
+                                ok ->
+                                    ets:delete_object(?TAB,
+                                                      Entry),
+                                    {OkN + 1, FailN, First};
+                                {error, _} = E ->
+                                    %% Stay dirty for a later
+                                    %% flush; never crash the
+                                    %% caller mid-flush.
+                                    {OkN, FailN + 1,
+                                     case First of
+                                         none -> E;
+                                         _ -> First
+                                     end}
+                            end;
+                        _ -> {OkN, FailN, First}
                     end
             end
-        end, 0, Dirty),
-    {ok, Persisted}.
+        end, {0, 0, none}, Dirty),
+    case Failed of
+        0 -> {ok, Persisted};
+        _ -> {error, {flush_failed, #{failed => Failed,
+                                      persisted => Persisted,
+                                      first => FirstErr}}}
+    end.
 
 clear() -> ets:delete_all_objects(?TAB), ok.
 

@@ -10,7 +10,8 @@
 %% a crashed connection process with an empty reply.
 -module(nestd_http).
 -behaviour(gen_server).
--export([start_link/0, port/0, bind_ip/0, route/4, status_text/1]).
+-export([start_link/0, port/0, bind_ip/0, route/4, status_text/1,
+         valid_request/2, parse_headers/1, content_length/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
@@ -38,7 +39,8 @@ bind_ip() ->
 init([]) ->
     {ok, Listen} = gen_tcp:listen(port(), [binary, {active, false},
                                            {ip, bind_ip()},
-                                           {reuseaddr, true}, {packet, raw}]),
+                                           {reuseaddr, true}, {packet, raw},
+                                           {backlog, 1024}]),
     spawn_link(fun() -> accept(Listen) end),
     {ok, Listen}.
 
@@ -458,15 +460,21 @@ route2(<<"GET">>, Segs, Path0, _) ->
             case nestd_router:peek_state(b2l(Class), b2l(Id)) of
                 not_found -> json(404, #{error => <<"cell_not_found">>});
                 {ok, State} ->
-                    Msgs = maps:get(messages, State, []),
-                    {Offset, Limit} = page_params(Path0),
-                    Page = lists:sublist(
-                             lists:nthtail(min(Offset, length(Msgs)), Msgs),
-                             Limit),
-                    json(200, #{count => maps:get(count, State, 0),
-                                messages => Page,
-                                total => length(Msgs),
-                                offset => Offset, limit => Limit})
+                    case page_params(Path0) of
+                        {error, bad_query} ->
+                            json(400, #{error => <<"bad_query">>});
+                        {ok, {Offset, Limit}} ->
+                            Msgs = maps:get(messages, State, []),
+                            Page = lists:sublist(
+                                     lists:nthtail(
+                                       min(Offset, length(Msgs)), Msgs),
+                                     Limit),
+                            json(200,
+                                 #{count => maps:get(count, State, 0),
+                                   messages => Page,
+                                   total => length(Msgs),
+                                   offset => Offset, limit => Limit})
+                    end
             end;
         [<<"kv">>, Ns, Key] ->
             case nestd_kv:get(b2l(Ns), b2l(Key)) of
@@ -490,7 +498,9 @@ route2(<<"GET">>, Segs, Path0, _) ->
                            end,
                     json(200, #{node => Node,
                                 epoch => maps:get(epoch, Rec, 0)});
-                not_found -> json(404, #{error => <<"not_found">>})
+                not_found -> json(404, #{error => <<"not_found">>});
+                {error, _} ->
+                    json(503, #{error => <<"store_unavailable">>})
             end;
         [<<"deploy">>, <<"current">>] ->
             json(200, #{generation => nestd_deploy:current_generation()});
@@ -499,7 +509,12 @@ route2(<<"GET">>, Segs, Path0, _) ->
 route2(<<"PUT">>, [<<"kv">>, Ns, Key], _Path0, Body) ->
     case decode_json(Body) of
         M when is_map(M) ->
-            V = maps:get(<<"value">>, M, <<>>),
+            %% Missing value is a client error, not a silent
+            %% empty-string write.
+            V = case maps:find(<<"value">>, M) of
+                    {ok, Value} -> Value;
+                    error -> throw(bad_json)
+                end,
             case nestd_kv:put(b2l(Ns), b2l(Key), V) of
                 ok -> json(200, #{ok => true});
                 {error, _} ->
@@ -575,18 +590,43 @@ json_id_token(Body) ->
             {Id, Token};
         _ -> throw(bad_json)
     end.
+%% Strict paging: offset/limit, when present, must be canonical
+%% decimal integers in range, at most once each. Anything else
+%% is a 400, never a silent default/clamp (SEP-C). Unknown
+%% query keys are ignored.
 page_params(Path0) ->
     Query = case binary:split(Path0, <<"?">>) of
                 [_, Q] -> Q; _ -> <<>> end,
     Pairs = [binary:split(P, <<"=">>) ||
              P <- binary:split(Query, <<"&">>, [global]), P =/= <<>>],
-    Get = fun(K, Def) ->
-              case [V || [Kk, V] <- Pairs, Kk =:= K] of
-                  [V | _] -> case (catch binary_to_integer(V)) of
-                                 I when is_integer(I), I >= 0 -> I;
-                                 _ -> Def end;
-                  [] -> Def end end,
-    {Get(<<"offset">>, 0), min(Get(<<"limit">>, 100), 1000)}.
+    case {page_param(Pairs, <<"offset">>, 0, 0, 10000000),
+          page_param(Pairs, <<"limit">>, 100, 1, 1000)} of
+        {{ok, Offset}, {ok, Limit}} -> {ok, {Offset, Limit}};
+        _ -> {error, bad_query}
+    end.
+page_param(Pairs, Key, Default, Lo, Hi) ->
+    case [V || [K, V] <- Pairs, K =:= Key] of
+        [] -> {ok, Default};
+        [V] ->
+            case canonical_uint(V) of
+                {ok, I} when I >= Lo, I =< Hi -> {ok, I};
+                _ -> error
+            end;
+        _ -> error
+    end.
+canonical_uint(<<>>) -> error;
+canonical_uint(V) when byte_size(V) > 10 -> error;
+canonical_uint(V) ->
+    case lists:all(fun(C) -> C >= $0 andalso C =< $9 end,
+                   binary_to_list(V)) of
+        false -> error;
+        true ->
+            I = binary_to_integer(V),
+            case integer_to_binary(I) =:= V of
+                true -> {ok, I};
+                false -> error
+            end
+    end.
 segments(Path) -> [S || S <- binary:split(Path, <<"/">>, [global]), S =/= <<>>].
 b2l(B) -> binary_to_list(B).
 

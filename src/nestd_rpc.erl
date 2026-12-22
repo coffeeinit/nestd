@@ -13,6 +13,9 @@ call(Binding, Id, Msg, Timeout) ->
     end.
 
 call_cell(Class, Id, Msg) -> call_cell(Class, Id, Msg, 5000).
+call_cell(_Class, _Id, _Msg, Timeout)
+  when not is_integer(Timeout); Timeout < 0 ->
+    {error, {invalid_timeout, Timeout}};
 call_cell(Class, Id, Msg, Timeout) ->
     Parent = self(), Ref = make_ref(),
     Pid = spawn(fun() ->

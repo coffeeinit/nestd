@@ -36,6 +36,7 @@ parse(["deploy", "prune", Keep]) -> parse_id({deploy_prune}, Keep);
 parse(["cell", "delete", Class, Id]) -> {ok, {cell_delete, Class, Id}};
 parse(["cell", "gc", "--dry-run"]) -> {ok, cell_gc_dry_run};
 parse(["version"]) -> {ok, version};
+parse(["deploy", "prune"]) -> {error, {usage, ["deploy", "prune"]}};
 parse(["deploy", Dir]) -> {ok, {deploy, Dir}};
 parse(["kv", "get", Ns, K]) -> {ok, {kv_get, Ns, K}};
 parse(["kv", "put", Ns, K, V]) -> {ok, {kv_put, Ns, K, V}};
@@ -61,6 +62,8 @@ parse(["object", "head", B, K]) -> {ok, {object_head, B, K}};
 parse(["object", "list", B]) -> {ok, {object_list, B}};
 parse(["object", "delete", B, K]) -> {ok, {object_delete, B, K}};
 parse(["backup", "restore", File, Dir]) -> {ok, {backup_restore, File, Dir}};
+parse(["backup", "restore"]) ->
+    {error, {usage, ["backup", "restore"]}};
 parse(["backup", File]) -> {ok, {backup, File}};
 parse(Args) -> {error, {usage, Args}}.
 
@@ -79,7 +82,12 @@ dispatch(Args) when is_list(Args) ->
     end;
 dispatch(help) -> {ok, help()};
 dispatch({deploy, Dir}) -> nestd_deploy:deploy(Dir);
-dispatch(deploy_current) -> {ok, nestd_deploy:current()};
+dispatch(deploy_current) ->
+    case nestd_deploy:current() of
+        {ok, Rec} -> {ok, Rec};
+        none -> {ok, none};
+        {error, _} = E -> E
+    end;
 dispatch(deploy_rollback) -> nestd_deploy:rollback();
 dispatch(deploy_list) -> {ok, nestd_deploy:list_generations()};
 dispatch({deploy_prune, Keep}) -> nestd_deploy:prune(Keep);
@@ -121,16 +129,28 @@ dispatch({sql_insert, Db, T, Json}) ->
         _ -> {error, bad_json}
     end;
 dispatch({object_put, B, K, Text}) ->
-    {ok, nestd_objects:put(B, K, list_to_binary(Text))};
+    case nestd_objects:put(B, K, list_to_binary(Text)) of
+        ok -> {ok, ok};
+        {error, _} = E -> E
+    end;
 dispatch({object_get, B, K}) ->
     case nestd_objects:get(B, K) of
         {ok, Bin} -> {ok, Bin};
         not_found -> {error, not_found};
         E -> E
     end;
-dispatch({object_head, B, K}) -> nestd_objects:head(B, K);
+dispatch({object_head, B, K}) ->
+    case nestd_objects:head(B, K) of
+        {ok, _} = Ok -> Ok;
+        not_found -> {error, not_found};
+        {error, _} = E -> E
+    end;
 dispatch({object_list, B}) -> {ok, nestd_objects:list(B)};
-dispatch({object_delete, B, K}) -> {ok, nestd_objects:delete(B, K)};
+dispatch({object_delete, B, K}) ->
+    case nestd_objects:delete(B, K) of
+        ok -> {ok, ok};
+        {error, _} = E -> E
+    end;
 dispatch({backup, File}) -> nestd_backup:backup(File);
 dispatch({backup_restore, File, Dir}) -> nestd_backup:restore(File, Dir);
 dispatch(Other) -> {error, {not_dispatchable, Other}}.

@@ -97,7 +97,9 @@ allow_rule(Entry) when is_binary(Entry) ->
             end;
         _ -> <<"# invalid allow entry">>
     end;
-allow_rule(Entry) -> allow_rule(list_to_binary(Entry)).
+allow_rule(Entry) when is_list(Entry) ->
+    allow_rule(list_to_binary(Entry));
+allow_rule(_Entry) -> <<"# invalid allow entry">>.
 
 %% Privileged container options are operator-only: rejected
 %% unless Config has operator => true, app env
@@ -110,6 +112,8 @@ operator_opts_allowed(Config) ->
 privileged_keys() ->
     [binds, cap_add, networks, host_config, dns, docker_socket,
      privileged, security_opt, extra_hosts, hostname].
+validate_config(Config) when not is_map(Config) ->
+    {error, {invalid_config, not_a_map}};
 validate_config(Config) ->
     Backend = backend_of(Config),
     Checks = [{vcpu, maps:get(vcpu, Config, 1),
@@ -177,21 +181,44 @@ hardened_config(Config) ->
 
 init([]) -> {ok, #{instances => #{}}}.
 
+valid_name(Name) when is_list(Name), Name =/= "",
+                      length(Name) =< 128 ->
+    lists:all(fun(C) -> C > 32 andalso C < 127 andalso
+                        C =/= $/ andalso C =/= $\\ end, Name);
+valid_name(_) -> false.
+valid_port(P) -> is_integer(P) andalso P >= 1 andalso P =< 65535.
+%% Host port 0 = ephemeral assignment (legacy expose_port/3).
+valid_host_port(P) -> is_integer(P) andalso P >= 0 andalso P =< 65535.
+
 handle_call({start, Name, Config}, _From, S) ->
     Instances = maps:get(instances, S),
-    Class = maps:get(class, Config, "default"),
-    Max = maps:get(max_instances, Config, 1),
-    Running = length([1 || {_, I} <- maps:to_list(Instances),
-                            maps:get(class, I) =:= Class,
-                            maps:get(state, I) =:= running]),
+    {Class, Max} = case Config of
+                       M when is_map(M) ->
+                           {maps:get(class, M, "default"),
+                            maps:get(max_instances, M, 1)};
+                       _ -> {"default", 1}
+                   end,
+    %% Instance limit counts every live instance of the class,
+    %% not just running ones: pausing/sleeping must not free a
+    %% slot for unbounded starts (SEP-C).
+    Live = length([1 || {_, I} <- maps:to_list(Instances),
+                         maps:get(class, I) =:= Class]),
     Result = case nestd_features:check(container) of
                  {error, _} = E -> E;
                  ok ->
-                     case validate_config(Config) of
-                         {error, _} = E -> E;
-                         ok when Running >= Max ->
-                             {error, {instance_limit, Class, Max}};
-                         ok -> boot(Name, Config)
+                     case {valid_name(Name), validate_config(Config)} of
+                         {false, _} ->
+                             {error, {invalid_name, Name}};
+                         {_, {error, _} = E} -> E;
+                         {true, ok} ->
+                             case maps:is_key(Name, Instances) of
+                                 true ->
+                                     {error, {already_exists, Name}};
+                                 false when Live >= Max ->
+                                     {error,
+                                      {instance_limit, Class, Max}};
+                                 false -> boot(Name, Config)
+                             end
                      end
              end,
     case Result of
@@ -214,11 +241,16 @@ handle_call({destroy, Name}, _From, S) ->
     {reply, ok, S#{instances := maps:remove(Name, Instances)}};
 handle_call({exec, Name, Cmd}, _From, S) ->
     {reply, with_running(Name, S, fun(Inst) -> exec_instance(Inst, Cmd) end), S};
-handle_call({expose_port, Name, GuestPort, _HostPort}, _From, S) ->
+handle_call({expose_port, Name, GuestPort, HostPort}, _From, S) ->
     Instances = maps:get(instances, S),
-    case maps:get(Name, Instances, none) of
-        none -> {reply, {error, not_found}, S};
-        Inst ->
+    case {valid_port(GuestPort), valid_host_port(HostPort),
+          maps:get(Name, Instances, none)} of
+        {false, _, _} ->
+            {reply, {error, {invalid_port, GuestPort}}, S};
+        {_, false, _} ->
+            {reply, {error, {invalid_port, HostPort}}, S};
+        {_, _, none} -> {reply, {error, not_found}, S};
+        {_, _, Inst} ->
             Ports = lists:usort([GuestPort | maps:get(ports, Inst, [])]),
             {reply, ok,
              S#{instances := Instances#{Name => Inst#{ports := Ports}}}}
@@ -409,8 +441,24 @@ exec_instance(Inst, Cmd) ->
                         B when is_binary(B) -> binary_to_list(B);
                         Parts -> string:join([to_str(P) || P <- Parts], " ")
                     end,
-            Out = os:cmd("cd " ++ Root ++ " && " ++ Shell ++ " 2>&1"),
-            {ok, list_to_binary(Out)}
+            %% Capture the exit code like the docker backend:
+            %% nonzero is {error,{exec_failed,Code,Out,_}}, never
+            %% a silent {ok,_} (SEP-C).
+            Wrapped = "cd " ++ Root ++ " && ( " ++ Shell ++
+                      " ) 2>&1; printf '\\n__NESTD_EXIT__:%s\\n' \"$?\"",
+            Out = list_to_binary(os:cmd(Wrapped)),
+            case binary:split(Out, <<"\n__NESTD_EXIT__:">>) of
+                [Body, CodeBin] ->
+                    Code = (catch binary_to_integer(
+                                    string:trim(CodeBin))),
+                    case Code of
+                        0 -> {ok, Body};
+                        I when is_integer(I) ->
+                            {error, {exec_failed, I, Body, <<>>}};
+                        _ -> {ok, Out}
+                    end;
+                _ -> {ok, Out}
+            end
     end.
 
 file_put_instance(Inst, Path, Bin) ->
@@ -421,9 +469,14 @@ file_put_instance(Inst, Path, Bin) ->
                                      [{filename:basename(Path), Bin}],
                                      maps:get(docker_opts, Inst));
         false ->
-            Full = filename:join(maps:get(root, Inst), Path),
-            ok = filelib:ensure_dir(Full),
-            file:write_file(Full, Bin)
+            case fake_path(maps:get(root, Inst), Path) of
+                {ok, Full} ->
+                    case filelib:ensure_dir(Full) of
+                        ok -> file:write_file(Full, Bin);
+                        {error, R} -> {error, R}
+                    end;
+                {error, _} = E -> E
+            end
     end.
 
 file_get_instance(Inst, Path) ->
@@ -439,11 +492,55 @@ file_get_instance(Inst, Path) ->
                 {error, _} = E -> E
             end;
         false ->
-            case file:read_file(filename:join(maps:get(root, Inst), Path)) of
-                {ok, B} -> {ok, B};
-                {error, enoent} -> {error, not_found};
+            case fake_path(maps:get(root, Inst), Path) of
+                {ok, Full} ->
+                    case file:read_file(Full) of
+                        {ok, B} -> {ok, B};
+                        {error, enoent} -> {error, not_found};
+                        {error, _} = E -> E
+                    end;
                 {error, _} = E -> E
             end
+    end.
+
+%% Fake-backend file API confinement: relative paths only, no
+%% ".." components, and no symlink component (parent or final)
+%% may redirect the operation outside the container root.
+fake_path(Root, Path0) ->
+    Path = case Path0 of
+               B when is_binary(B) -> binary_to_list(B);
+               L when is_list(L) -> L;
+               _ -> ""
+           end,
+    Parts = string:split(Path, "/", all),
+    Valid = Path =/= "" andalso hd(Path) =/= $/ andalso
+            not lists:member(0, Path) andalso
+            lists:all(fun(P) -> P =/= "" andalso P =/= ".." end,
+                      Parts),
+    case Valid of
+        false -> {error, {path_escape, Path0}};
+        true ->
+            Clean = [P || P <- Parts, P =/= "."],
+            case Clean of
+                [] -> {error, {path_escape, Path0}};
+                _ ->
+                    Full = filename:join([Root | Clean]),
+                    case has_symlink_component(Root, Clean) of
+                        true -> {error, {path_escape, Path0}};
+                        false -> {ok, Full}
+                    end
+            end
+    end.
+has_symlink_component(_Root, []) -> false;
+has_symlink_component(Root, [Part | Rest]) ->
+    Path = filename:join(Root, Part),
+    case file:read_link_info(Path) of
+        {ok, Info} ->
+            case element(3, Info) of
+                symlink -> true;
+                _ -> has_symlink_component(Path, Rest)
+            end;
+        _ -> false
     end.
 
 pause_instance(Inst, NewState) ->
@@ -464,6 +561,14 @@ pause_instance(Inst, NewState) ->
     end.
 
 unpause_instance(Inst) ->
+    %% Only paused/sleeping can unpause; a stopped container
+    %% must go through wake/start, not silently become running.
+    case maps:get(state, Inst) of
+        running -> {ok, Inst};
+        stopped -> {error, {not_paused, stopped}};
+        _ -> unpause_live(Inst)
+    end.
+unpause_live(Inst) ->
     case is_docker(Inst) of
         true ->
             case nestd_docker:container_unpause(maps:get(docker_id, Inst),

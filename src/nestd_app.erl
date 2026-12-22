@@ -17,14 +17,31 @@ apply_env_config() ->
     case load_config() of
         {error, _} = E -> E;
         {ok, Cfg} ->
+            %% Transactional: a failed apply restores the exact
+            %% pre-apply app env, so a retry (or a caller that
+            %% catches the boot error) never runs on a half-
+            %% applied mix of old and new config (SEP-C).
+            Snapshot = application:get_all_env(nestd),
             Steps = [fun() -> apply_cfg(Cfg) end,
                      fun() -> apply_env_overrides(Cfg) end,
                      fun() -> validate_env_matrix() end,
                      fun() -> validate_port_conflicts() end,
                      fun() -> nestd_auth:validate_boot() end,
                      fun() -> nestd_tls:validate_config() end],
-            first_error(Steps)
+            case first_error(Steps) of
+                ok -> ok;
+                {error, _} = E ->
+                    restore_app_env(Snapshot),
+                    E
+            end
     end.
+restore_app_env(Snapshot) ->
+    Current = [K || {K, _V} <- application:get_all_env(nestd)],
+    [application:unset_env(nestd, K)
+     || K <- Current, not lists:keymember(K, 1, Snapshot)],
+    [application:set_env(nestd, K, V, [{persistent, true}])
+     || {K, V} <- Snapshot],
+    ok.
 
 %% Strict load: missing/malformed/duplicate/unknown config is a
 %% typed boot error, never a crash or a silent default.
@@ -50,6 +67,9 @@ validate_env_matrix() ->
          || F <- nestd_features:known()],
     Steps = [fun() -> env_on_off("NESTD_OPERATOR_AUTH") end,
              fun() -> env_on_off("NESTD_DATA_AUTH") end,
+             fun() -> env_one_zero("NESTD_ALLOW_FAKE") end,
+             fun() -> env_one_zero(
+                        "NESTD_CONTAINER_OPERATOR_OPTS") end,
              fun() -> env_bind() end] ++ FeatureSteps,
     first_error(Steps).
 
@@ -58,6 +78,17 @@ env_on_off(Name) ->
         false -> ok;
         "on" -> ok;
         "off" -> ok;
+        V -> {error, {invalid_env_value, Name, V}}
+    end.
+
+%% Test/operator gates are exactly "1" (on) or "0"/unset
+%% (off); anything else is a typo that must fail boot rather
+%% than silently mean off.
+env_one_zero(Name) ->
+    case os:getenv(Name) of
+        false -> ok;
+        "1" -> ok;
+        "0" -> ok;
         V -> {error, {invalid_env_value, Name, V}}
     end.
 
@@ -211,7 +242,22 @@ set_bin(Cfg, Key, Env) ->
     case maps:get(Key, Cfg, none) of
         none -> ok;
         "" -> {error, {invalid_config_value, Key, ""}};
-        V -> application:set_env(nestd, Env, list_to_binary(V)), ok
+        V ->
+            %% Credential values in the file must be valid even
+            %% when an env var would override them (same as
+            %% integer config): a short token on disk is a
+            %% config error, not silently masked.
+            MinLen = case Key of
+                         "secret_store_key" -> 1;
+                         _ -> 16
+                     end,
+            case length(V) >= MinLen of
+                true ->
+                    application:set_env(nestd, Env,
+                                        list_to_binary(V)), ok;
+                false ->
+                    {error, {invalid_config_value, Key, V}}
+            end
     end.
 set_bool(Cfg, Key, Env) ->
     case maps:get(Key, Cfg, none) of

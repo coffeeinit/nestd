@@ -80,7 +80,7 @@ fi
 
 echo "== CLI: basics =="
 run_case "help"           "usage: nestd" cli help
-run_case "version"        "nestd 1.3.0"  cli version
+run_case "version"        "nestd 1.3.1"  cli version
 run_case "diagnose"       "docker socket" cli diagnose
 run_case "alarms"         ""             cli alarms
 
@@ -147,7 +147,7 @@ run_case "backup restore" "files" cli backup restore "$TMP/backup.snap" "$TMP/re
 run_case "backup files on disk" "" test -n "$(find "$TMP/restored" -type f -print -quit 2>/dev/null)"
 
 echo "== CLI: daemon-client mode (operator API, no app start) =="
-run_case "daemon version"    "nestd 1.3.0" cli_daemon version
+run_case "daemon version"    "nestd 1.3.1" cli_daemon version
 run_case "daemon diagnose"   "docker socket" cli_daemon diagnose
 run_case "daemon alarms"     ""            cli_daemon alarms
 run_case "daemon kv put"     ""            cli_daemon kv put dns dkey dvalue
@@ -163,7 +163,7 @@ run_case "daemon object get" "daemon-object" cli_daemon object get dbkt k1
 run_case "daemon deploy current" "generation" cli_daemon deploy current
 run_case "daemon logs"       ""            cli_daemon logs agent one
 run_case "fast kv get"       "dvalue"      env NESTD_HTTP_PORT=$PORT bash scripts/nestd-fast.sh kv get dns dkey
-run_case "fast version"      "nestd 1.3.0" env NESTD_HTTP_PORT=$PORT bash scripts/nestd-fast.sh version
+run_case "fast version"      "nestd 1.3.1" env NESTD_HTTP_PORT=$PORT bash scripts/nestd-fast.sh version
 
 echo "== CLI: cell delete/gc =="
 run_case "cell delete"    "" cli cell delete agent one

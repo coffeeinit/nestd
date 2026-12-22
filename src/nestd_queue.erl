@@ -366,7 +366,18 @@ parse_frames(<<Len:32, Crc:32, Rest/binary>>, Off, Acc)
         true ->
             case (catch binary_to_term(Bin, [safe])) of
                 {'EXIT', _} -> {lists:reverse(Acc), Off};
-                Event -> parse_frames(Tail, Off + 8 + Len, [Event | Acc])
+                Event ->
+                    case valid_event(Event) of
+                        true ->
+                            parse_frames(Tail, Off + 8 + Len,
+                                         [Event | Acc]);
+                        %% Valid CRC, unknown/wrong-typed
+                        %% event: corrupt tail, truncate here
+                        %% like a torn frame. Replaying it
+                        %% crashed init and boot-looped the
+                        %% app (SEP-A run_queue).
+                        false -> {lists:reverse(Acc), Off}
+                    end
             end;
         false -> {lists:reverse(Acc), Off}
     end;
@@ -374,6 +385,75 @@ parse_frames(_Tail, Off, Acc) -> {lists:reverse(Acc), Off}.
 
 replay(Events) ->
     lists:foldl(fun apply_event/2, #{}, Events).
+
+%% Replayable event shapes (see commit/2 callers). Anything
+%% else in the log is corruption, not an instruction.
+valid_q(Q) -> is_list(Q) orelse is_binary(Q) orelse is_atom(Q).
+valid_id(Id) -> is_integer(Id) andalso Id > 0.
+valid_event({snapshot, Legacy}) -> valid_snapshot(Legacy);
+valid_event({recover}) -> true;
+valid_event({push, Q, Id, _Body}) ->
+    valid_q(Q) andalso valid_id(Id);
+valid_event({push_batch, Q, Items}) when is_list(Items) ->
+    valid_q(Q) andalso
+    lists:all(fun({Id, _Body}) -> valid_id(Id);
+                 (_) -> false
+              end, Items);
+valid_event({pull, Q, Deliveries, Deadline, Now})
+  when is_list(Deliveries), is_integer(Now) ->
+    valid_q(Q) andalso
+    (Deadline =:= infinity orelse is_integer(Deadline)) andalso
+    lists:all(fun({Id, Token}) ->
+                      valid_id(Id) andalso
+                      (is_binary(Token) orelse Token =:= none);
+                 (Id) when is_integer(Id) -> valid_id(Id);
+                 (_) -> false
+              end, Deliveries);
+valid_event({ack, Q, Id}) -> valid_q(Q) andalso valid_id(Id);
+valid_event({ack_batch, Q, Ids}) when is_list(Ids) ->
+    valid_q(Q) andalso lists:all(fun valid_id/1, Ids);
+valid_event({nack, Q, Id}) -> valid_q(Q) andalso valid_id(Id);
+valid_event(_) -> false.
+
+valid_snapshot(Legacy) when is_map(Legacy) ->
+    lists:all(
+      fun({Q, S}) when is_map(S) ->
+              Items = maps:get(items, S, []),
+              Inflight = maps:get(inflight, S, #{}),
+              Dlq = maps:get(dlq, S, []),
+              Next = maps:get(next, S, 1),
+              valid_q(Q) andalso is_list(Items) andalso
+              is_map(Inflight) andalso is_list(Dlq) andalso
+              is_integer(Next) andalso
+              lists:all(fun({Id, _B, Att}) ->
+                                valid_id(Id) andalso
+                                is_integer(Att) andalso Att >= 0;
+                           ({Id, _B, Att, _Tok}) ->
+                                valid_id(Id) andalso
+                                is_integer(Att) andalso Att >= 0;
+                           (_) -> false
+                        end, Items) andalso
+              lists:all(fun({Id, V}) ->
+                                valid_id(Id) andalso
+                                valid_inflight(V)
+                        end, maps:to_list(Inflight)) andalso
+              lists:all(fun({Id, _B}) -> valid_id(Id);
+                           (_) -> false
+                        end, Dlq);
+         (_) -> false
+      end, maps:to_list(Legacy));
+valid_snapshot(_) -> false.
+
+valid_inflight({_B, Att}) ->
+    is_integer(Att) andalso Att >= 0;
+valid_inflight({_B, Att, Dl}) ->
+    is_integer(Att) andalso Att >= 0 andalso
+    (Dl =:= infinity orelse is_integer(Dl));
+valid_inflight({_B, Att, Dl, Token}) ->
+    is_integer(Att) andalso Att >= 0 andalso
+    (Dl =:= infinity orelse is_integer(Dl)) andalso
+    (is_binary(Token) orelse Token =:= none);
+valid_inflight(_) -> false.
 
 apply_event({snapshot, Legacy}, _Queues) -> from_legacy(Legacy);
 apply_event({recover}, Queues) ->

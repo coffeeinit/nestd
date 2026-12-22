@@ -10,15 +10,55 @@
 -define(MAX_BODY, 1048576).
 -define(TIMEOUT_MS, 10000).
 
-parse_allowlist(S) -> [case string:split(string:trim(E),":") of
-    [H] -> {H,443}; [H,P] -> {H,list_to_integer(P)} end
-    || E <- string:split(S,",",all), string:trim(E) =/= ""].
+%% Invalid entries are dropped (fail closed: they allow
+%% nothing), never a list_to_integer crash on operator config.
+%% Hosts are normalised (lowercase, no trailing dot/brackets)
+%% so EXAMPLE.com, example.com. and example.com are one entry.
+parse_allowlist(S) ->
+    [Entry || E <- string:split(to_list(S), ",", all),
+              string:trim(E) =/= "",
+              Entry <- [parse_entry(string:trim(E))],
+              Entry =/= invalid].
+parse_entry("[" ++ Rest) ->
+    case string:split(Rest, "]:") of
+        [Host, Port] -> entry(normalize_host(Host), Port);
+        _ ->
+            case string:trim(Rest, trailing, "]") of
+                Host -> entry(normalize_host(Host), "443")
+            end
+    end;
+parse_entry(E) ->
+    case string:split(E, ":", all) of
+        [Host] -> entry(normalize_host(Host), "443");
+        [Host, Port] -> entry(normalize_host(Host), Port);
+        _ -> invalid
+    end.
+entry("", _Port) -> invalid;
+entry(Host, PortStr) ->
+    case (catch list_to_integer(string:trim(PortStr))) of
+        P when is_integer(P), P >= 1, P =< 65535 ->
+            case integer_to_list(P) =:= string:trim(PortStr) of
+                true -> {Host, P};
+                false -> invalid
+            end;
+        _ -> invalid
+    end.
+normalize_host(H) ->
+    Lower = string:lowercase(string:trim(to_list(H))),
+    NoBrackets = case Lower of
+                     "[" ++ Rest ->
+                         string:trim(Rest, trailing, "]");
+                     _ -> Lower
+                 end,
+    string:trim(NoBrackets, trailing, ".").
 
 allowed(Host, Port, Allow) ->
     case private_host(Host) of
         true -> {error, private_range_denied};
         false ->
-            case lists:member({Host, Port}, Allow) of
+            Norm = normalize_host(Host),
+            NormAllow = [{normalize_host(H), P} || {H, P} <- Allow],
+            case lists:member({Norm, Port}, NormAllow) of
                 true -> ok;
                 false -> {error, not_allowlisted}
             end
@@ -27,11 +67,9 @@ allowed(Host, Port, Allow) ->
 %% private_host/1: true for private/reserved/metadata hosts and
 %% for any obfuscated IP encoding (fail closed).
 private_host(H0) ->
-    H = string:lowercase(string:trim(to_list(H0))),
-    Host = case H of
-               "[" ++ Rest -> string:trim(Rest, trailing, "]");
-               _ -> H
-           end,
+    %% Trailing dot is the same host (127.0.0.1. == 127.0.0.1);
+    %% strip it before every check or it bypasses the ranges.
+    Host = normalize_host(H0),
     Encoded = lists:any(fun(C) -> lists:member(C, Host) end, "%")
         orelse obfuscated_ip(Host),
     Encoded

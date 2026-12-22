@@ -551,7 +551,7 @@ cli_subcommands() ->
     ok = file:write_file(filename:join(Bundle, "nestd.yml"), <<"http_port: 8787\n">>),
     {ok, Gen} = nestd_cli:dispatch(["deploy", Bundle]),
     ?assert(is_integer(Gen) andalso Gen >= 1),
-    {ok, {ok, Current}} = nestd_cli:dispatch(["deploy", "current"]),
+    {ok, Current} = nestd_cli:dispatch(["deploy", "current"]),
     ?assertEqual(Gen, maps:get(generation, Current)),
     BackupFile = tmp("backup") ++ ".nsnap",
     {ok, #{files := FileCount}} = nestd_cli:dispatch(["backup", BackupFile]),

@@ -9,15 +9,22 @@
          lock_page/1, crc64/1, crc64/2,
          lz4_compress/1, lz4_decompress/1, lz4_decompress/2]).
 
-parse_wal(<<Header24:24/binary, C1:32, C2:32, Rest/binary>>) ->
+parse_wal(Bin) ->
+    try parse_wal_impl(Bin)
+    catch throw:bad_wal_magic -> {error, bad_wal} end.
+
+parse_wal_impl(<<Header24:24/binary, C1:32, C2:32, Rest/binary>>) ->
     <<Magic:32, _Ver:32, PageSize:32, _Ckpt:32, Salt1:32, Salt2:32>> = Header24,
     BigEndian = (Magic =:= 16#377f0682),
-    true = (Magic =:= 16#377f0682) orelse (Magic =:= 16#377f0683),
+    case (Magic =:= 16#377f0682) orelse (Magic =:= 16#377f0683) of
+        false -> throw(bad_wal_magic);
+        true -> ok
+    end,
     {S1, S2} = wal_checksum(Header24, 0, 0, BigEndian),
     HeaderOk = (S1 =:= C1) andalso (S2 =:= C2),
     Frames = frames(Rest, PageSize, Salt1, Salt2, C1, C2, BigEndian, []),
     {ok, #{page_size => PageSize, header_checksum_ok => HeaderOk, frames => Frames}};
-parse_wal(_) -> {error, bad_wal}.
+parse_wal_impl(_) -> {error, bad_wal}.
 
 frames(Bin, PageSize, Salt1, Salt2, PC1, PC2, BE, Acc)
   when byte_size(Bin) >= 24 + PageSize ->
@@ -51,13 +58,20 @@ encode_pages(Pages) ->
     <<"NST1", (length(Pages)):32, Body/binary>>.
 
 decode_pages(<<"NST1", Count:32, Rest/binary>>) ->
-    decode_pages(Rest, Count, []).
+    decode_pages(Rest, Count, []);
+decode_pages(_) -> {error, bad_pages_file}.
 decode_pages(_Rest, 0, Acc) -> {ok, lists:reverse(Acc)};
 decode_pages(<<Pgno:32, Len:32, Sha:32/binary, C:Len/binary, Rest/binary>>,
-             N, Acc) ->
-    Data = zlib:uncompress(C),
-    Sha = crypto:hash(sha256, Data),
-    decode_pages(Rest, N - 1, [{Pgno, Data} | Acc]).
+             N, Acc) when N > 0 ->
+    try zlib:uncompress(C) of
+        Data ->
+            case crypto:hash(sha256, Data) of
+                Sha -> decode_pages(Rest, N - 1, [{Pgno, Data} | Acc]);
+                _ -> {error, {page_checksum_mismatch, Pgno}}
+            end
+    catch _:_ -> {error, {corrupt_page, Pgno}}
+    end;
+decode_pages(_, _, _) -> {error, truncated_pages_file}.
 
 %% Compaction: list of page-lists oldest..newest, latest page wins.
 compact(PageLists) ->

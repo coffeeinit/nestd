@@ -6,6 +6,7 @@ echo "== make check (warnings) =="; make check
 echo "== make test =="; make test
 echo "== parity =="; make parity
 echo "== test-cmds =="; bash scripts/test-cmds.sh
+echo "== separate subsystems =="; bash scripts/test-separate.sh
 echo "== chaos =="; bash scripts/chaos-check.sh
 echo "== backup drill =="; bash scripts/backup-drill.sh
 echo "== upgrade compat =="; bash scripts/upgrade-check.sh

@@ -277,7 +277,12 @@ shed_all(Class, Ids, N) ->
 send_retry(Class, Id, Msg) -> send_retry(Class, Id, Msg, 5).
 send_retry(Class, Id, Msg, 0) -> nestd_router:send(Class, Id, Msg);
 send_retry(Class, Id, Msg, N) ->
-    try nestd_router:send(Class, Id, Msg)
+    try nestd_router:send(Class, Id, Msg) of
+        {error, {persist_refused, _}} ->
+            timer:sleep(200), send_retry(Class, Id, Msg, N - 1);
+        {error, {ownership_refused, _}} ->
+            timer:sleep(200), send_retry(Class, Id, Msg, N - 1);
+        Other -> Other
     catch exit:_ ->
         timer:sleep(200), send_retry(Class, Id, Msg, N - 1)
     end.

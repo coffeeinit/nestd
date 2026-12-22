@@ -46,8 +46,12 @@ start_link(App, Class, Id) ->
         {error, {shutdown, Reason}} -> {error, Reason};
         Other -> Other
     end.
-message(Pid, Msg) -> gen_statem:call(Pid, {message, Msg}).
-get_state(Pid) -> gen_statem:call(Pid, get_state).
+%% Every message persists (fsyncs) before replying and a hot
+%% cell serialises its queue, so the 5s default call timeout
+%% is too small under concurrent load (SEP-A run_cell).
+-define(CALL_TIMEOUT, 180000).
+message(Pid, Msg) -> gen_statem:call(Pid, {message, Msg}, ?CALL_TIMEOUT).
+get_state(Pid) -> gen_statem:call(Pid, get_state, ?CALL_TIMEOUT).
 set_alarm(Pid, Ms) -> gen_statem:cast(Pid, {set_alarm, Ms}).
 %% Synchronous shed: caller (delete/GC) must know terminate-time
 %% persist finished before it deletes keys.
@@ -131,10 +135,15 @@ run_constructor(Spec, Context) ->
     case Result of
         ok -> {ok, State};
         {ok, NewState} when is_map(NewState) ->
-            %% Constructor may reshape state but not reset the
-            %% activation count or drop the core keys.
-            {ok, normalize(NewState#{activations :=
-                                     maps:get(activations, State)})};
+            case valid_state(NewState) of
+                true ->
+                    %% Constructor may reshape state but not
+                    %% reset the activation count or drop the
+                    %% core keys.
+                    {ok, normalize(NewState#{activations :=
+                                             maps:get(activations, State)})};
+                false -> {error, invalid_constructor_state}
+            end;
         {error, Reason} -> {error, Reason};
         Other -> {error, {bad_constructor_result, Other}}
     end.
@@ -142,7 +151,7 @@ run_constructor(Spec, Context) ->
 %% Activation count of a resident cell (pid), or of the persisted
 %% state for App/Class/Id without activating it (0 if never run).
 activation_count(Pid) when is_pid(Pid) ->
-    gen_statem:call(Pid, activation_count).
+    gen_statem:call(Pid, activation_count, ?CALL_TIMEOUT).
 activation_count(App, Class, Id) ->
     S = load_state(norm(App), norm(Class), norm(Id)),
     {ok, maps:get(activations, S, 0)}.
@@ -162,11 +171,22 @@ init({App, Class, Id}) ->
                        App, Class, Id, nestd_fleet:node_id())
             end,
     case Claim of
-        {ok, Epoch} -> init_claimed(App, Class, Id, Epoch);
+        {ok, Epoch} ->
+            try init_claimed(App, Class, Id, Epoch)
+            catch throw:{corrupt_state, Reason} ->
+                      {stop, {shutdown, {corrupt_state, Reason}}}
+            end;
         {error, Reason} -> {stop, {shutdown, {ownership_refused, Reason}}}
     end.
 init_claimed(App, Class, Id, Epoch) ->
-    Loaded = normalize(load_state(App, Class, Id)),
+    Loaded = case (catch load_state(App, Class, Id)) of
+                 {'EXIT', LoadReason} ->
+                     %% Corrupt persisted state is a typed
+                     %% activation refusal, never a crash and
+                     %% never a silently fresh cell.
+                     throw({corrupt_state, LoadReason});
+                 S -> normalize(S)
+             end,
     Activation = maps:get(activations, Loaded, 0) + 1,
     State0 = Loaded#{activations := Activation},
     Context = #{app => App, class => Class, id => Id,
@@ -188,6 +208,19 @@ init_claimed(App, Class, Id, Epoch) ->
         {error, Reason} ->
             {stop, {shutdown, {constructor_failed, Class, Id, Reason}}}
     end.
+
+%% Persisted state shape: a map whose core fields, when
+%% present, have the right types. Anything else is corrupt:
+%% normalising it into a fresh state would silently resurrect
+%% the cell at count 0 over its real history.
+valid_state(S) when is_map(S) ->
+    Count = maps:get(count, S, 0),
+    Acts = maps:get(activations, S, 0),
+    is_integer(Count) andalso Count >= 0 andalso
+    is_integer(Acts) andalso Acts >= 0 andalso
+    is_list(maps:get(messages, S, [])) andalso
+    is_list(maps:get(inbox, S, []));
+valid_state(_) -> false.
 
 normalize(S) when is_map(S) ->
     S#{count => maps:get(count, S, 0),
@@ -262,9 +295,18 @@ handle_event(info, renew_ownership, resident, D) ->
               %% Do not reset idle state_timeout: renew is not
               %% activity, else short TTL keeps cells resident.
               {keep_state, D};
-        {error, Reason} ->
+        {error, Reason} when Reason =:= ownership_lost;
+                              Reason =:= no_owner ->
             %% Self-fence: ownership lost, stop without persisting.
-            {stop, {shutdown, {self_fenced, Reason}}, D#{fenced => true}}
+            {stop, {shutdown, {self_fenced, Reason}}, D#{fenced => true}};
+        {error, {owned_by, _, _} = Reason} ->
+            {stop, {shutdown, {self_fenced, Reason}}, D#{fenced => true}};
+        {error, _Transient} ->
+            %% Store contention/timeout is not ownership loss:
+            %% retry soon; the guarded persist still fences us
+            %% if ownership actually expires meanwhile.
+            erlang:send_after(250, self(), renew_ownership),
+            {keep_state, D}
     end;
 handle_event(info, alarm_fire, resident, D = #{state := S}) ->
     _ = (catch nestd_waker:delete_hint(maps:get(class, D),
@@ -293,16 +335,28 @@ load_state(App, Class, Id) ->
             case nestd_fleet:read_state_guarded_app(App, Class, Id) of
                 {ok, _Epoch, S} when is_map(S),
                                      is_map_key(count, S),
-                                     is_map_key(messages, S) -> S;
+                                     is_map_key(messages, S) ->
+                    case valid_state(S) of
+                        true -> S;
+                        false -> load_mirror(App, Class, Id,
+                                             Default)
+                    end;
                 %% Guarded payload may be gate-proof ack data,
                 %% not cell state: fall back to plain mirror.
-                _ ->
-                    case nestd_store:get(key(App, Class, Id)) of
-                        {ok, _V, S} -> S;
-                        not_found -> Default;
-                        {error, _} = E -> error(E)
-                    end
+                _ -> load_mirror(App, Class, Id, Default)
             end
+    end.
+
+load_mirror(App, Class, Id, Default) ->
+    Key = key(App, Class, Id),
+    case nestd_store:get(Key) of
+        {ok, _V, S} ->
+            case valid_state(S) of
+                true -> S;
+                false -> error({corrupt_cell_state, Key})
+            end;
+        not_found -> Default;
+        {error, _} = E -> error(E)
     end.
 
 sqlite_path() -> filename:join(nestd_store:dir(), "cell-state.db").
@@ -335,8 +389,12 @@ persist(D = #{app := A, class := C, id := I, state := S}) ->
     end.
 
 schedule_renew() ->
+    %% Jittered ttl/3..2ttl/3: thousands of resident cells must
+    %% not renew ownership in lockstep and storm the store lock.
     Ttl = application:get_env(nestd, lease_ttl_ms, 10000),
-    erlang:send_after(max(10, Ttl div 3), self(), renew_ownership),
+    Base = max(10, Ttl div 3),
+    erlang:send_after(Base + rand:uniform(Base), self(),
+                      renew_ownership),
     ok.
 
 cap_list(L, Cap) when length(L) =< Cap -> L;

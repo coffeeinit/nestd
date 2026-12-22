@@ -40,7 +40,7 @@ get(Path) ->
 
 health_alias_node() ->
     {200, B} = get("/.well-known/nestd/health"),
-    ?assert(binary:match(B, <<"1.3.0">>) =/= nomatch),
+    ?assert(binary:match(B, <<"1.3.1">>) =/= nomatch),
     ?assert(binary:match(B, <<"node">>) =/= nomatch), ok.
 
 body_limit_413() ->
@@ -79,4 +79,4 @@ cli_final() ->
                  nestd_cli:parse(["cell","gc","--dry-run"])), ok.
 
 version_final() ->
-    ?assertEqual({ok, "nestd 1.3.0"}, nestd_cli:dispatch(version)), ok.
+    ?assertEqual({ok, "nestd 1.3.1"}, nestd_cli:dispatch(version)), ok.

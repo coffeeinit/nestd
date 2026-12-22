@@ -49,10 +49,15 @@ unpack_chunks(Rest, Count, _Acc) ->
     case split_chunks(Rest, Count, []) of
         {ok, Items} ->
             Raws = pmap(fun({Sha, C}) ->
-                            Raw = zlib:uncompress(C),
-                            case crypto:hash(sha256, Raw) =:= Sha of
-                                true -> {ok, Raw};
-                                false -> {error, checksum_mismatch}
+                            try zlib:uncompress(C) of
+                                Raw ->
+                                    case crypto:hash(sha256, Raw)
+                                         =:= Sha of
+                                        true -> {ok, Raw};
+                                        false ->
+                                            {error, checksum_mismatch}
+                                    end
+                            catch _:_ -> {error, corrupt_chunk}
                             end
                         end, Items),
             case [E || {error, _} = E <- Raws] of
@@ -62,7 +67,8 @@ unpack_chunks(Rest, Count, _Acc) ->
         E -> E
     end.
 
-split_chunks(_Rest, 0, Acc) -> {ok, lists:reverse(Acc)};
+split_chunks(<<>>, 0, Acc) -> {ok, lists:reverse(Acc)};
+split_chunks(_Rest, 0, _Acc) -> {error, trailing_snapshot_data};
 split_chunks(<<Len:32, Sha:32/binary, C:Len/binary, Rest/binary>>, N, Acc) ->
     split_chunks(Rest, N - 1, [{Sha, C} | Acc]);
 split_chunks(_, _, _) -> {error, truncated_snapshot}.
@@ -119,7 +125,11 @@ delta(Old, New) ->
     <<"NSDL1", (length(NewChunks)):32, (byte_size(New)):64,
       (crypto:hash(sha256, New))/binary, (length(Carry)):32, Body/binary>>.
 
-apply_delta(Old, <<"NSDL1", NewN:32, NewSize:64, NewSha:32/binary,
+apply_delta(Old, Delta) ->
+    try apply_delta_impl(Old, Delta)
+    catch _:_ -> {error, delta_mismatch} end.
+
+apply_delta_impl(Old, <<"NSDL1", NewN:32, NewSize:64, NewSha:32/binary,
                    CarryN:32, Rest/binary>>) ->
     case read_carried(Rest, CarryN, #{}) of
         {error, _} = E -> E;
@@ -137,14 +147,17 @@ apply_delta(Old, <<"NSDL1", NewN:32, NewSize:64, NewSha:32/binary,
                 false -> {error, delta_mismatch}
             end
     end;
-apply_delta(_Old, _Delta) -> {error, bad_delta}.
+apply_delta_impl(_Old, _Delta) -> {error, bad_delta}.
 
 read_carried(_Rest, 0, Acc) -> {ok, Acc};
 read_carried(<<I:32, Len:32, Sha:32/binary, C:Len/binary, Rest/binary>>,
              N, Acc) ->
-    Raw = zlib:uncompress(C),
-    case crypto:hash(sha256, Raw) =:= Sha of
-        true -> read_carried(Rest, N - 1, Acc#{I => Raw});
-        false -> {error, checksum_mismatch}
+    try zlib:uncompress(C) of
+        Raw ->
+            case crypto:hash(sha256, Raw) =:= Sha of
+                true -> read_carried(Rest, N - 1, Acc#{I => Raw});
+                false -> {error, checksum_mismatch}
+            end
+    catch _:_ -> {error, corrupt_chunk}
     end;
 read_carried(_, _, _) -> {error, bad_delta}.

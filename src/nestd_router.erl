@@ -16,21 +16,27 @@ start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 %% router still owns activation/shed/monitoring; a stale ETS entry
 %% (cell died) falls back to the router path.
 -define(REG, nestd_router_reg).
+%% Activation is serialised through this gen_server and each
+%% first-touch persists (fsyncs) before replying, so 1000
+%% concurrent first-touches legitimately queue for seconds;
+%% the 5s default call timeout killed callers mid-queue
+%% (SEP-A run_cell). Same bound as nestd_container.
+-define(CALL_TIMEOUT, 180000).
 send(Class, Id, Msg) -> send("default", Class, Id, Msg).
 send(App, Class, Id, Msg) ->
     case lookup({App, Class, Id}) of
         {ok, Pid} ->
             try nestd_cell:message(Pid, Msg)
-            catch exit:_ -> gen_server:call(?MODULE, {send, App, Class, Id, Msg}) end;
-        none -> gen_server:call(?MODULE, {send, App, Class, Id, Msg})
+            catch exit:_ -> gen_server:call(?MODULE, {send, App, Class, Id, Msg}, ?CALL_TIMEOUT) end;
+        none -> gen_server:call(?MODULE, {send, App, Class, Id, Msg}, ?CALL_TIMEOUT)
     end.
 get_state(Class, Id) -> get_state("default", Class, Id).
 get_state(App, Class, Id) ->
     case lookup({App, Class, Id}) of
         {ok, Pid} ->
             try nestd_cell:get_state(Pid)
-            catch exit:_ -> gen_server:call(?MODULE, {get_state, App, Class, Id}) end;
-        none -> gen_server:call(?MODULE, {get_state, App, Class, Id})
+            catch exit:_ -> gen_server:call(?MODULE, {get_state, App, Class, Id}, ?CALL_TIMEOUT) end;
+        none -> gen_server:call(?MODULE, {get_state, App, Class, Id}, ?CALL_TIMEOUT)
     end.
 lookup(Key) ->
     case ets:info(?REG) of
@@ -61,7 +67,16 @@ peek_state(Class, Id) ->
                 _ ->
                     Key = "cells/" ++ Class ++ "/" ++ Id ++ "/state",
                     case nestd_store:get(Key) of
-                        {ok, _V, S} -> {ok, S};
+                        {ok, _V, S} when is_map(S),
+                                         is_map_key(count, S),
+                                         is_map_key(messages, S),
+                                         is_integer(map_get(count, S)),
+                                         is_list(map_get(messages, S)) ->
+                            {ok, S};
+                        %% Valid term, wrong shape: corrupt,
+                        %% never a state the caller trusts.
+                        {ok, _V, _WrongShape} ->
+                            {error, {corrupt, Key}};
                         not_found -> not_found;
                         {error, _} = E -> E
                     end
@@ -69,11 +84,11 @@ peek_state(Class, Id) ->
     end.
 set_alarm(_Class, _Id, Ms) when not is_integer(Ms); Ms < 0 ->
     {error, {invalid_alarm_ms, Ms}};
-set_alarm(Class, Id, Ms) -> gen_server:call(?MODULE, {set_alarm, Class, Id, Ms}).
-list_resident() -> gen_server:call(?MODULE, list).
+set_alarm(Class, Id, Ms) -> gen_server:call(?MODULE, {set_alarm, Class, Id, Ms}, ?CALL_TIMEOUT).
+list_resident() -> gen_server:call(?MODULE, list, ?CALL_TIMEOUT).
 shed(Class, Id) -> shed("default", Class, Id).
-shed(App, Class, Id) -> gen_server:call(?MODULE, {shed, {App, Class, Id}}).
-shed_idle(N) -> gen_server:call(?MODULE, {shed_idle, N}).
+shed(App, Class, Id) -> gen_server:call(?MODULE, {shed, {App, Class, Id}}, ?CALL_TIMEOUT).
+shed_idle(N) -> gen_server:call(?MODULE, {shed_idle, N}, ?CALL_TIMEOUT).
 %% Permanent deletion: shed resident cell, delete state+ownership
 %% keys (incl. epoch state) from store. Irreversible.
 delete_cell(Class, Id) -> delete_cell("default", Class, Id).

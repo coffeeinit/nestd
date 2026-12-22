@@ -13,29 +13,39 @@
 -export([start_link/0, port/0, accept_key/1, encode_frame/2,
          decode_frame/1, decode_frame2/1, text_frame/1, binary_frame/1,
          ping_frame/1, pong_frame/1, close_frame/1]).
--export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2,
+         terminate/2]).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 port() ->
-    %% Invalid env falls back instead of crashing callers; boot
-    %% validation (nestd_app) rejects it for the daemon itself.
+    %% Configured 0 = ephemeral (tests): report the actual
+    %% bound port once listening, never a guessed fixed port.
+    case persistent_term:get({nestd_actual_port, ws_port}, undefined) of
+        P when is_integer(P), P > 0 -> P;
+        _ -> configured_port()
+    end.
+configured_port() ->
     case os:getenv("NESTD_WS_PORT") of
         false -> application:get_env(nestd, ws_port, 8788);
         V -> case (catch list_to_integer(string:trim(V))) of
-                 I when is_integer(I), I >= 1, I =< 65535 -> I;
+                 I when is_integer(I), I >= 0, I =< 65535 -> I;
                  _ -> application:get_env(nestd, ws_port, 8788)
              end
     end.
 
 init([]) ->
-    {ok, Listen} = gen_tcp:listen(port(), [binary, {active, false},
+    {ok, Listen} = gen_tcp:listen(configured_port(), [binary, {active, false},
                                            {ip, nestd_http:bind_ip()},
                                            {reuseaddr, true}, {packet, raw}]),
+    {ok, Actual} = inet:port(Listen),
+    persistent_term:put({nestd_actual_port, ws_port}, Actual),
     spawn_link(fun() -> accept(Listen) end),
     {ok, Listen}.
 handle_call(_, _From, S) -> {reply, ok, S}.
 handle_cast(_, S) -> {noreply, S}.
 handle_info(_, S) -> {noreply, S}.
+terminate(_Reason, _S) ->
+    persistent_term:erase({nestd_actual_port, ws_port}), ok.
 
 accept(Listen) ->
     case gen_tcp:accept(Listen) of

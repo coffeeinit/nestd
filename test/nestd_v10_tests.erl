@@ -11,8 +11,8 @@ run() ->
           integer_to_list(erlang:system_time(microsecond)),
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent,true}]),
-    application:set_env(nestd, http_port, 18931, [{persistent,true}]),
-    application:set_env(nestd, ws_port, 18932, [{persistent,true}]),
+    application:set_env(nestd, http_port, 0, [{persistent,true}]),
+    application:set_env(nestd, ws_port, 0, [{persistent,true}]),
     application:set_env(nestd, data_auth, true, [{persistent,true}]),
     os:putenv("NESTD_OPERATOR_SECRET", "v10-secret-0123456789"),
     _ = application:stop(nestd), timer:sleep(200),
@@ -31,14 +31,14 @@ run() ->
 
 bearer() -> [{"Authorization", "Bearer v10-secret-0123456789"}].
 req(Method, Path, Hdrs, Body) ->
-    Url = "http://127.0.0.1:18931" ++ Path,
+    Url = "http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "" ++ Path,
     R = case Method of
             get -> {Url, Hdrs};
             _ -> {Url, Hdrs, "application/json", Body} end,
     {ok, {{_, Code, _}, _, Resp}} = httpc:request(Method, R, [], []),
     {Code, Resp}.
 raw(Payload) ->
-    {ok, S} = gen_tcp:connect("127.0.0.1", 18931, [binary, {active, false}]),
+    {ok, S} = gen_tcp:connect("127.0.0.1", nestd_http:port(), [binary, {active, false}]),
     ok = gen_tcp:send(S, Payload),
     Resp = case gen_tcp:recv(S, 0, 3000) of
                {ok, D} -> D; _ -> <<>> end,
@@ -66,9 +66,9 @@ b04_store_wildcard_delete() ->
     ?assertNot(lists:member(Key, nestd_store:list("cells/agent"))), ok.
 b05_ws_token_origin() ->
     Handshake = fun(Path, Extra) ->
-        {ok, S} = gen_tcp:connect("127.0.0.1", 18932, [binary, {active, false}]),
+        {ok, S} = gen_tcp:connect("127.0.0.1", nestd_ws:port(), [binary, {active, false}]),
         Key = base64:encode(crypto:strong_rand_bytes(16)),
-        ok = gen_tcp:send(S, ["GET ", Path, " HTTP/1.1\r\nHost: 127.0.0.1:18932\r\n",
+        ok = gen_tcp:send(S, ["GET ", Path, " HTTP/1.1\r\nHost: 127.0.0.1:" ++ integer_to_list(nestd_ws:port()) ++ "\r\n",
             "Upgrade: websocket\r\nConnection: Upgrade\r\n",
             "Sec-WebSocket-Key: ", Key, "\r\n", Extra, "\r\n"]),
         R = case gen_tcp:recv(S, 0, 3000) of {ok, D} -> D; _ -> <<>> end,
@@ -79,7 +79,7 @@ b05_ws_token_origin() ->
                           "Origin: http://evil.example\r\n"),
     ?assertEqual(nomatch, binary:match(BadOrigin, <<"101">>)),
     Good = Handshake("/ws/agent/b05?token=v10-secret-0123456789",
-                     "Origin: http://127.0.0.1:18932\r\n"),
+                     "Origin: http://127.0.0.1:" ++ integer_to_list(nestd_ws:port()) ++ "\r\n"),
     ?assert(binary:match(Good, <<"101">>) =/= nomatch), ok.
 b06_invalid_json() ->
     {400, _} = req(post, "/cell/agent/b06/message", bearer(), "not-json"),

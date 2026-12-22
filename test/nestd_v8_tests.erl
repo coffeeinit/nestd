@@ -10,9 +10,9 @@ run() ->
           integer_to_list(erlang:system_time(microsecond)),
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent,true}]),
-    application:set_env(nestd, http_port, 18911, [{persistent,true}]),
+    application:set_env(nestd, http_port, 0, [{persistent,true}]),
     application:set_env(nestd, data_auth, false, [{persistent,true}]),
-    application:set_env(nestd, ws_port, 18912, [{persistent,true}]),
+    application:set_env(nestd, ws_port, 0, [{persistent,true}]),
     application:unset_env(nestd, operator_secret),
     _ = application:stop(nestd),
     [case whereis(M) of undefined -> ok;
@@ -51,7 +51,7 @@ operator_cli() ->
             {"x-nestd-nonce", binary_to_list(Nonce)},
             {"x-nestd-signature", binary_to_list(Sig)}],
     {ok, {{_, 200, _}, _, Resp}} = httpc:request(
-        post, {"http://127.0.0.1:18911/operator/cli", Hdrs,
+        post, {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/operator/cli", Hdrs,
                "application/json", Body}, [], []),
     ?assert(binary:match(list_to_binary(Resp), <<"nestd 1.3.1">>) =/= nomatch),
     ok.

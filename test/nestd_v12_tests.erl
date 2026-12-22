@@ -11,8 +11,6 @@
 -define(assertMatch(Pat, Expr), (fun() -> case (Expr) of Pat -> ok; Other -> error({assertMatch, ?LINE, Other}) end end)()).
 -define(assertNot(X), (fun() -> case (X) of false -> ok; Other -> error({assertNot, ?LINE, Other}) end end)()).
 
--define(HTTP, 18961).
--define(WS, 18962).
 
 run() ->
     Dir = "/tmp/nestd-v12-test-" ++ os:getpid() ++ "-" ++
@@ -20,8 +18,8 @@ run() ->
     put(v12_dir, Dir),
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent,true}]),
-    application:set_env(nestd, http_port, ?HTTP, [{persistent,true}]),
-    application:set_env(nestd, ws_port, ?WS, [{persistent,true}]),
+    application:set_env(nestd, http_port, 0, [{persistent,true}]),
+    application:set_env(nestd, ws_port, 0, [{persistent,true}]),
     application:set_env(nestd, data_auth, true, [{persistent,true}]),
     application:set_env(nestd, node_id, "v12-node", [{persistent,true}]),
     [os:unsetenv(V) || V <- ["NESTD_CONFIG", "NESTD_BIND",
@@ -229,7 +227,10 @@ app_config_env_matrix() ->
              {none, [{"NESTD_HTTP_PORT", "99999"}], error},
              {none, [{"NESTD_HTTP_PORT", "abc"}], error},
              {none, [{"NESTD_HTTP_PORT", ""}], error},
-             {none, [{"NESTD_WS_PORT", "18961"}], error},
+             {none, [{"NESTD_HTTP_PORT", "18961"},
+                     {"NESTD_WS_PORT", "18961"}], error},
+             {none, [{"NESTD_HTTP_PORT", "0"},
+                     {"NESTD_WS_PORT", "0"}], ok},
              {none, [{"NESTD_BIND", "not-an-ip"}], error},
              {none, [{"NESTD_BIND", "127.0.0.1"}], ok},
              {none, [{"NESTD_FEATURE_PG", "banana"}], error},
@@ -530,7 +531,7 @@ queue_concurrent_stress() ->
 
 raw_http(Payload) -> raw_http(Payload, 3000).
 raw_http(Payload, Timeout) ->
-    {ok, S} = gen_tcp:connect("127.0.0.1", ?HTTP,
+    {ok, S} = gen_tcp:connect("127.0.0.1", nestd_http:port(),
                               [binary, {active, false}]),
     ok = gen_tcp:send(S, Payload),
     Resp = recv_all(S, <<>>, Timeout),
@@ -603,7 +604,7 @@ http_fuzz_corpus() ->
      end || {Expected, Payload} <- Cases],
     %% Random garbage connections: daemon survives.
     rand:seed(exsplus, {99, 7, 13}),
-    [begin {ok, S} = gen_tcp:connect("127.0.0.1", ?HTTP,
+    [begin {ok, S} = gen_tcp:connect("127.0.0.1", nestd_http:port(),
                                      [binary, {active, false}]),
            gen_tcp:send(S, crypto:strong_rand_bytes(256)),
            gen_tcp:close(S)
@@ -696,7 +697,7 @@ ws_handshake(Path, Extra) -> ws_handshake(Path, Extra, "GET", "13",
                                           base64:encode(
                                             crypto:strong_rand_bytes(16))).
 ws_handshake(Path, Extra, Method, Version, Key) ->
-    {ok, S} = gen_tcp:connect("127.0.0.1", ?WS,
+    {ok, S} = gen_tcp:connect("127.0.0.1", nestd_ws:port(),
                               [binary, {active, false}]),
     Req = iolist_to_binary(
             [Method, " ", Path, " HTTP/1.1\r\nHost: 127.0.0.1\r\n",
@@ -825,7 +826,7 @@ ws_fuzz_corpus() ->
     %% Trickled handshake bounded by total deadline.
     application:set_env(nestd, ws_handshake_deadline_ms, 400),
     try
-        {ok, S2} = gen_tcp:connect("127.0.0.1", ?WS,
+        {ok, S2} = gen_tcp:connect("127.0.0.1", nestd_ws:port(),
                                    [binary, {active, false}]),
         ok = gen_tcp:send(S2, <<"GET /ws/agent/slow HTTP/1.1\r\n">>),
         T0 = erlang:monotonic_time(millisecond),
@@ -961,9 +962,12 @@ kill9_cas_round() ->
     Out = os:cmd("erl -noshell -pa " ++ ebin_dir() ++
                  " -eval '" ++ Verify ++ "'"),
     {match, [VS, RS, MsS]} =
-        re:run(Out, "CASRECOVER v=([0-9]+) r=\\{ok,([0-9]+)\\} "
-                    "ms=([0-9]+)",
-               [{capture, all_but_first, list}]),
+        case re:run(Out, "CASRECOVER v=([0-9]+) r=\\{ok,([0-9]+)\\} "
+                         "ms=([0-9]+)",
+                    [{capture, all_but_first, list}]) of
+            {match, _} = M -> M;
+            nomatch -> error({cas_recover_failed, Out})
+        end,
     ?assertEqual(list_to_integer(VS) + 1, list_to_integer(RS)),
     ?assert(list_to_integer(MsS) < 5000),
     io:format("v12 kill9 cas recovered at version ~s in ~sms~n",

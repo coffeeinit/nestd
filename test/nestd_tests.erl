@@ -8,7 +8,8 @@ setup() ->
     Dir = "/tmp/nestd-test-" ++ os:getpid() ++ "-" ++ integer_to_list(erlang:system_time(microsecond)),
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent, true}]),
-    application:set_env(nestd, http_port, 18787, [{persistent, true}]),
+    application:set_env(nestd, http_port, 0, [{persistent, true}]),
+    application:set_env(nestd, ws_port, 0, [{persistent, true}]),
     application:set_env(nestd, data_auth, false, [{persistent,true}]),
     application:set_env(nestd, idle_ms, 500, [{persistent, true}]),
     {ok, _} = application:ensure_all_started(nestd),
@@ -164,11 +165,11 @@ agent_mock() ->
 http_routes() ->
     {ok, _} = application:ensure_all_started(inets),
     {ok, {{_, 200, _}, _, Health}} =
-        httpc:request("http://127.0.0.1:18787/health"),
+        httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/health"),
     ?assert(binary:match(iolist_to_binary(Health), <<"ok">>) =/= nomatch),
     {ok, {{_, 200, _}, _, _}} = httpc:request(post,
-        {"http://127.0.0.1:18787/cell/agent/http1/message", [],
+        {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/cell/agent/http1/message", [],
          "application/json", <<"{\"message\":\"hi\"}">>}, [], []),
     {ok, {{_, 200, _}, _, State}} =
-        httpc:request("http://127.0.0.1:18787/cell/agent/http1/state"),
+        httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/cell/agent/http1/state"),
     ?assert(binary:match(iolist_to_binary(State), <<"hi">>) =/= nomatch).

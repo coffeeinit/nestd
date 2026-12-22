@@ -12,18 +12,24 @@
 -behaviour(gen_server).
 -export([start_link/0, port/0, bind_ip/0, route/4, status_text/1,
          valid_request/2, parse_headers/1, content_length/1]).
--export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2,
+         terminate/2]).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 %% Env wins so CLI client commands (cell send/list/inspect, which
 %% do not start the app) target the same port as the daemon.
 port() ->
-    %% Invalid env falls back instead of crashing CLI callers;
-    %% boot validation (nestd_app) rejects it for the daemon.
+    %% Configured 0 = ephemeral (tests): report the actual
+    %% bound port once listening, never a guessed fixed port.
+    case persistent_term:get({nestd_actual_port, http_port}, undefined) of
+        P when is_integer(P), P > 0 -> P;
+        _ -> configured_port()
+    end.
+configured_port() ->
     case os:getenv("NESTD_HTTP_PORT") of
         false -> application:get_env(nestd, http_port, 8787);
         V -> case (catch list_to_integer(string:trim(V))) of
-                 I when is_integer(I), I >= 1, I =< 65535 -> I;
+                 I when is_integer(I), I >= 0, I =< 65535 -> I;
                  _ -> application:get_env(nestd, http_port, 8787)
              end
     end.
@@ -37,10 +43,12 @@ bind_ip() ->
                   {ok, Addr} -> Addr; _ -> {127, 0, 0, 1} end
     end.
 init([]) ->
-    {ok, Listen} = gen_tcp:listen(port(), [binary, {active, false},
+    {ok, Listen} = gen_tcp:listen(configured_port(), [binary, {active, false},
                                            {ip, bind_ip()},
                                            {reuseaddr, true}, {packet, raw},
                                            {backlog, 1024}]),
+    {ok, Actual} = inet:port(Listen),
+    persistent_term:put({nestd_actual_port, http_port}, Actual),
     spawn_link(fun() -> accept(Listen) end),
     {ok, Listen}.
 
@@ -633,6 +641,8 @@ b2l(B) -> binary_to_list(B).
 handle_call(_, _From, S) -> {reply, ok, S}.
 handle_cast(_, S) -> {noreply, S}.
 handle_info(_, S) -> {noreply, S}.
+terminate(_Reason, _S) ->
+    persistent_term:erase({nestd_actual_port, http_port}), ok.
 
 version() ->
     _ = application:load(nestd),

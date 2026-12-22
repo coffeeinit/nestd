@@ -53,9 +53,9 @@ setup(Name) ->
                     %% Own ports so parallel suites on default
                     %% ports do not collide; a harness-started
                     %% app keeps whatever ports it chose.
-                    application:set_env(nestd, http_port, 19101,
+                    application:set_env(nestd, http_port, 0,
                                         [{persistent, true}]),
-                    application:set_env(nestd, ws_port, 19102,
+                    application:set_env(nestd, ws_port, 0,
                                         [{persistent, true}])
             end,
             application:set_env(nestd, store_dir, Dir,

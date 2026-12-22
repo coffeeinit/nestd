@@ -11,8 +11,8 @@ run() ->
           integer_to_list(erlang:system_time(microsecond)),
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent,true}]),
-    application:set_env(nestd, http_port, 18941, [{persistent,true}]),
-    application:set_env(nestd, ws_port, 18942, [{persistent,true}]),
+    application:set_env(nestd, http_port, 0, [{persistent,true}]),
+    application:set_env(nestd, ws_port, 0, [{persistent,true}]),
     application:set_env(nestd, data_auth, true, [{persistent,true}]),
     application:set_env(nestd, node_id, "v11-node", [{persistent,true}]),
     os:putenv("NESTD_OPERATOR_SECRET", "v11-operator-secret-0123456789"),
@@ -33,7 +33,7 @@ run() ->
     io:format("v11: ~p tests pass~n", [length(Tests)]), ok.
 
 req(Method, Path, Hdrs, Body) ->
-    Url = "http://127.0.0.1:18941" ++ Path,
+    Url = "http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "" ++ Path,
     R = case Method of
             get -> {Url, Hdrs};
             _ -> {Url, Hdrs, "application/json", Body} end,
@@ -42,7 +42,7 @@ req(Method, Path, Hdrs, Body) ->
 data_hdr() -> [{"Authorization", "Bearer v11-data-token-0123456789abcdef"}].
 oper_hdr() -> [{"Authorization", "Bearer v11-operator-secret-0123456789"}].
 raw(Payload) ->
-    {ok, S} = gen_tcp:connect("127.0.0.1", 18941, [binary, {active, false}]),
+    {ok, S} = gen_tcp:connect("127.0.0.1", nestd_http:port(), [binary, {active, false}]),
     ok = gen_tcp:send(S, Payload),
     Resp = recv_all(S, <<>>),
     gen_tcp:close(S), Resp.
@@ -165,9 +165,9 @@ a4_secret_boot_and_config() ->
     ok.
 
 ws_handshake(Path, Extra) ->
-    {ok, S} = gen_tcp:connect("127.0.0.1", 18942, [binary, {active, false}]),
+    {ok, S} = gen_tcp:connect("127.0.0.1", nestd_ws:port(), [binary, {active, false}]),
     Key = base64:encode(crypto:strong_rand_bytes(16)),
-    ok = gen_tcp:send(S, ["GET ", Path, " HTTP/1.1\r\nHost: 127.0.0.1:18942\r\n",
+    ok = gen_tcp:send(S, ["GET ", Path, " HTTP/1.1\r\nHost: 127.0.0.1:" ++ integer_to_list(nestd_ws:port()) ++ "\r\n",
         "Upgrade: websocket\r\nConnection: Upgrade\r\n",
         "Sec-WebSocket-Key: ", Key, "\r\n", Extra, "\r\n"]),
     R = case gen_tcp:recv(S, 0, 3000) of {ok, D} -> D; _ -> <<>> end,

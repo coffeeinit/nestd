@@ -312,10 +312,22 @@ acquire(Lock, Token, Attempt, Deadline) ->
     case file:make_dir(Lock) of
         ok ->
             Owner = filename:join(Lock, "owner"),
-            Info = io_lib:format("~s ~s ~s~n",
-                                 [os:getpid(), pid_to_list(self()), Token]),
+            %% Starttime pins the OS pid to this process instance:
+            %% a reused pid (dead writer, new verify VM) must not
+            %% look like a live lock owner forever.
+            Info = io_lib:format("~s ~s ~s ~s~n",
+                                 [os:getpid(), pid_to_list(self()), Token,
+                                  proc_starttime(os:getpid())]),
             case file:write_file(Owner, Info) of
                 ok -> ok;
+                {error, enoent} ->
+                    %% Lock dir was stolen/renamed between mkdir
+                    %% and owner write (holder descheduled past
+                    %% the empty-owner steal age): retry, not fatal.
+                    case erlang:monotonic_time(millisecond) >= Deadline of
+                        true -> {error, timeout};
+                        false -> acquire(Lock, Token, Attempt + 1, Deadline)
+                    end;
                 {error, R} -> _ = file:del_dir(Lock), {error, R}
             end;
         {error, eexist} ->
@@ -344,7 +356,7 @@ release(Lock, Token) ->
     %% stolen after a >dead-owner misjudgement; never delete a
     %% successor's lock).
     case read_owner(Lock) of
-        {ok, _OsPid, _ErlPid, Token} ->
+        {ok, _OsPid, _ErlPid, Token, _Start} ->
             _ = file:delete(filename:join(Lock, "owner")),
             _ = file:del_dir(Lock),
             ok;
@@ -355,7 +367,9 @@ read_owner(Lock) ->
     case file:read_file(filename:join(Lock, "owner")) of
         {ok, Bin} ->
             case string:split(string:trim(binary_to_list(Bin)), " ", all) of
-                [OsPid, ErlPid, Token] -> {ok, OsPid, ErlPid, Token};
+                [OsPid, ErlPid, Token] -> {ok, OsPid, ErlPid, Token, "0"};
+                [OsPid, ErlPid, Token, Start] ->
+                    {ok, OsPid, ErlPid, Token, Start};
                 _ -> error
             end;
         _ -> error
@@ -363,8 +377,8 @@ read_owner(Lock) ->
 
 maybe_steal(Lock, Token) ->
     Steal = case read_owner(Lock) of
-                {ok, OsPid, ErlPid, _Tok} ->
-                    owner_dead(Lock, OsPid, ErlPid);
+                {ok, OsPid, ErlPid, _Tok, Start} ->
+                    owner_dead(Lock, OsPid, ErlPid, Start);
                 error ->
                     %% Holder crashed between mkdir and owner write,
                     %% or owner file is corrupt: steal only once the
@@ -385,30 +399,58 @@ maybe_steal(Lock, Token) ->
             end
     end.
 
-owner_dead(Lock, OsPid, ErlPid) ->
+owner_dead(Lock, OsPid, ErlPid, Start) ->
+    case filelib:is_dir("/proc") of
+        false -> lock_age_sec(Lock) > 30;
+        true ->
+            case filelib:is_dir("/proc/" ++ OsPid) of
+                false -> true;
+                true when Start =/= "0" ->
+                    %% Pid exists but is a different process
+                    %% instance (reuse after kill -9): owner dead.
+                    case proc_starttime(OsPid) of
+                        Start -> owner_alive_same_instance(
+                                   OsPid, ErlPid);
+                        _ -> true
+                    end;
+                true -> owner_alive_same_instance(OsPid, ErlPid)
+            end
+    end.
+
+owner_alive_same_instance(OsPid, ErlPid) ->
     case OsPid =:= os:getpid() of
         true ->
-            %% Same VM (or pid reuse by this VM): the erlang pid
-            %% is authoritative.
             case (catch list_to_pid(ErlPid)) of
                 Pid when is_pid(Pid) -> not is_process_alive(Pid);
                 _ -> true
             end;
-        false ->
-            case filelib:is_dir("/proc") of
-                true -> not filelib:is_dir("/proc/" ++ OsPid);
-                %% No /proc (e.g. macOS): cannot prove death, fall
-                %% back to age so a crashed holder still recovers.
-                false -> lock_age_sec(Lock) > 30
-            end
+        false -> false
+    end.
+
+%% /proc/<pid>/stat field 22 (starttime), "0" if unavailable.
+%% comm may contain spaces/parens: parse after the last ") ".
+proc_starttime(PidStr) ->
+    case file:read_file("/proc/" ++ PidStr ++ "/stat") of
+        {ok, Bin} ->
+            Str = binary_to_list(Bin),
+            case string:split(Str, ") ", trailing) of
+                [_, Rest] ->
+                    Fields = string:split(Rest, " ", all),
+                    case length(Fields) >= 20 of
+                        true -> lists:nth(20, Fields);
+                        false -> "0"
+                    end;
+                _ -> "0"
+            end;
+        _ -> "0"
     end.
 
 lock_age_sec(Lock) ->
-    case file:read_file_info(Lock) of
-        {ok, Info} ->
-            Mtime = element(6, Info),
-            calendar:datetime_to_gregorian_seconds(
-              calendar:universal_time()) -
-            calendar:datetime_to_gregorian_seconds(Mtime);
+    %% POSIX mtime vs system_time: file_info default mtime is
+    %% local time, so universal_time() diff broke steal age by
+    %% the TZ offset (IST: empty lock never stolen, CAS wedged
+    %% to the 15s lock timeout after kill -9).
+    case file:read_file_info(Lock, [{time, posix}]) of
+        {ok, Info} -> erlang:system_time(second) - element(6, Info);
         _ -> 0
     end.

@@ -55,6 +55,15 @@ fi
 
 echo "repo=$REPO visibility=$VIS tag=$TAG dry_run=$DRY"
 
+# --- code-mode gate: full run-all must be green first -------
+# Refuse before commit/push/tag if any check fails. No skip.
+if [ $DRY -eq 1 ]; then
+  echo "DRY-RUN: python3 scripts/run-all.py (gate, must exit 0)"
+else
+  echo "== gate: python3 scripts/run-all.py =="
+  python3 scripts/run-all.py || die "run-all not green; refusing to publish"
+fi
+
 # --- git init / commit ------------------------------------------
 [ -d .git ] || run git init -b main
 # Refuse non-main (incl. detached HEAD): never silently move
@@ -95,13 +104,6 @@ if [ -d .git ] && git remote get-url origin >/dev/null 2>&1; then
   run git push -u origin main
 else
   run gh repo create "$REPO" "$VIS" --source=. --remote=origin --push
-fi
-
-# --- test before tag ---------------------------------------------
-if [ $DRY -eq 1 ]; then
-  echo "DRY-RUN: make test (before tagging)"
-else
-  make test || die "make test failed; not tagging"
 fi
 
 # --- tag + release ----------------------------------------------

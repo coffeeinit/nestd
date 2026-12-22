@@ -10,9 +10,9 @@ run() ->
           integer_to_list(erlang:system_time(microsecond)),
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent,true}]),
-    application:set_env(nestd, http_port, 18901, [{persistent,true}]),
+    application:set_env(nestd, http_port, 0, [{persistent,true}]),
     application:set_env(nestd, data_auth, false, [{persistent,true}]),
-    application:set_env(nestd, ws_port, 18902, [{persistent,true}]),
+    application:set_env(nestd, ws_port, 0, [{persistent,true}]),
     application:set_env(nestd, max_body_bytes, 64, [{persistent,true}]),
     _ = application:stop(nestd),
     [case whereis(M) of undefined -> ok;
@@ -35,7 +35,7 @@ run() ->
 
 get(Path) ->
     {ok, {{_, Code, _}, _, Body}} =
-        httpc:request(get, {"http://127.0.0.1:18901" ++ Path, []}, [], []),
+        httpc:request(get, {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "" ++ Path, []}, [], []),
     {Code, list_to_binary(Body)}.
 
 health_alias_node() ->
@@ -46,7 +46,7 @@ health_alias_node() ->
 body_limit_413() ->
     Big = lists:duplicate(200, $x),
     {ok, {{_, Code, _}, _, _}} = httpc:request(post,
-        {"http://127.0.0.1:18901/cell/a/b/message", [],
+        {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/cell/a/b/message", [],
          "application/json", Big}, [], []),
     ?assertEqual(413, Code), ok.
 

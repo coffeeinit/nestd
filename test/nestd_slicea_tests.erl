@@ -16,8 +16,8 @@ run() ->
           integer_to_list(erlang:system_time(microsecond)),
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent,true}]),
-    application:set_env(nestd, http_port, 18951, [{persistent,true}]),
-    application:set_env(nestd, ws_port, 18952, [{persistent,true}]),
+    application:set_env(nestd, http_port, 0, [{persistent,true}]),
+    application:set_env(nestd, ws_port, 0, [{persistent,true}]),
     application:set_env(nestd, data_auth, true, [{persistent,true}]),
     application:set_env(nestd, node_id, "sa-node", [{persistent,true}]),
     [application:unset_env(nestd, K) ||
@@ -56,7 +56,7 @@ cleanup_env() ->
     ok.
 
 req(Method, Path, Hdrs, Body) ->
-    Url = "http://127.0.0.1:18951" ++ Path,
+    Url = "http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "" ++ Path,
     R = case Method of
             get -> {Url, Hdrs};
             _ -> {Url, Hdrs, "application/json", Body} end,

@@ -358,7 +358,14 @@ env_int(Name, Env) ->
     case os:getenv(Name) of
         false -> ok;
         V -> Key = atom_to_list(Env),
-             case parse_int_in_range(V, int_range(Key)) of
+             %% Env 0 = ephemeral listener (tests/CI alongside a
+             %% running daemon); config-file ports stay 1..65535.
+             Range = case Env of
+                         http_port -> {0, 65535};
+                         ws_port -> {0, 65535};
+                         _ -> int_range(Key)
+                     end,
+             case parse_int_in_range(V, Range) of
                  {ok, I} -> application:set_env(nestd, Env, I), ok;
                  error -> {error, {invalid_env_value, Name, V}}
              end

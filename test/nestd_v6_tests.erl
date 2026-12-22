@@ -12,9 +12,9 @@ run() ->
           integer_to_list(erlang:system_time(microsecond)),
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent,true}]),
-    application:set_env(nestd, http_port, 18801, [{persistent,true}]),
+    application:set_env(nestd, http_port, 0, [{persistent,true}]),
     application:set_env(nestd, data_auth, false, [{persistent,true}]),
-    application:set_env(nestd, ws_port, 18802, [{persistent,true}]),
+    application:set_env(nestd, ws_port, 0, [{persistent,true}]),
     application:set_env(nestd, idle_ms, 60000, [{persistent,true}]),
     application:unset_env(nestd, features),
     %% Prior suites may leave orphan registered processes (app
@@ -93,7 +93,7 @@ feature_flags_disabled() ->
     ok = nestd_features:set(container, true),
     ok = nestd_features:set(telemetry, false),
     {ok, {{_, 503, _}, _, Body}} =
-        httpc:request("http://127.0.0.1:18801/metrics"),
+        httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/metrics"),
     ?assert(binary:match(iolist_to_binary(Body),
                          <<"feature_disabled">>) =/= nomatch),
     ok = nestd_features:set(telemetry, true),
@@ -214,12 +214,12 @@ telemetry_observer_metrics() ->
     ?assert(maps:get(memory_total, Info) > 0),
     ?assert(is_map(maps:get(features, Info))),
     {ok, {{_, 200, _}, _, Body}} =
-        httpc:request("http://127.0.0.1:18801/metrics"),
+        httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/metrics"),
     Bin = iolist_to_binary(Body),
     ?assert(binary:match(Bin, <<"observer">>) =/= nomatch),
     ?assert(binary:match(Bin, <<"process_count">>) =/= nomatch),
     {ok, {{_, 200, _}, _, Health}} =
-        httpc:request("http://127.0.0.1:18801/health"),
+        httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/health"),
     ?assert(binary:match(iolist_to_binary(Health), <<"1.3.1">>) =/= nomatch).
 
 gen_statem_gates_deep() ->
@@ -325,7 +325,7 @@ alarms_deep() ->
     ?assert(maps:get(count, State2) >= 1).
 
 ws_hibernating_deep() ->
-    {ok, Sock} = gen_tcp:connect("127.0.0.1", 18802,
+    {ok, Sock} = gen_tcp:connect("127.0.0.1", nestd_ws:port(),
                                  [binary, {active, false}, {packet, raw}]),
     Key = base64:encode(<<1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16>>),
     Req = <<"GET /ws/agent/wsdeep HTTP/1.1\r\nHost: localhost\r\n"

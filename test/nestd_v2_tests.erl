@@ -11,9 +11,9 @@ setup() ->
     ok = file:write_file(filename:join(Assets, "index.html"), <<"<h1>hi</h1>">>),
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent, true}]),
-    application:set_env(nestd, http_port, 18788, [{persistent, true}]),
+    application:set_env(nestd, http_port, 0, [{persistent, true}]),
     application:set_env(nestd, data_auth, false, [{persistent,true}]),
-    application:set_env(nestd, ws_port, 18789, [{persistent, true}]),
+    application:set_env(nestd, ws_port, 0, [{persistent, true}]),
     application:set_env(nestd, idle_ms, 60000, [{persistent, true}]),
     application:set_env(nestd, lease_ttl_ms, 300, [{persistent, true}]),
     application:set_env(nestd, assets_dir, Assets, [{persistent, true}]),
@@ -105,7 +105,7 @@ deploy_flip_rollback() ->
     ?assertEqual(1, nestd_deploy:current_generation()).
 
 ws_park_wake() ->
-    {ok, Sock} = gen_tcp:connect("127.0.0.1", 18789,
+    {ok, Sock} = gen_tcp:connect("127.0.0.1", nestd_ws:port(),
                                  [binary, {active, false}, {packet, raw}]),
     Key = base64:encode(<<"0123456789abcdef">>),
     Req = <<"GET /ws/agent/ws1 HTTP/1.1\r\nHost: localhost\r\n"
@@ -206,7 +206,7 @@ telemetry_metrics() ->
     ?assert(maps:get(<<"test_counter">>, Snap, 0) >= 1),
     ?assert(maps:is_key(<<"test_latency_le_10ms">>, Snap)),
     {ok, {{_, 200, _}, _, Body}} =
-        httpc:request("http://127.0.0.1:18788/metrics"),
+        httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/metrics"),
     ?assert(binary:match(iolist_to_binary(Body), <<"test_counter">>) =/= nomatch).
 
 auth_sign_replay() ->
@@ -218,11 +218,11 @@ auth_sign_replay() ->
                {"x-nestd-nonce", binary_to_list(Nonce)},
                {"x-nestd-signature", binary_to_list(Sig)}],
     {ok, {{_, 200, _}, _, _}} =
-        httpc:request(get, {"http://127.0.0.1:18788/operator/status", Headers}, [], []),
+        httpc:request(get, {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/operator/status", Headers}, [], []),
     {ok, {{_, 401, _}, _, _}} =
-        httpc:request(get, {"http://127.0.0.1:18788/operator/status", Headers}, [], []),
+        httpc:request(get, {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/operator/status", Headers}, [], []),
     {ok, {{_, 401, _}, _, _}} =
-        httpc:request("http://127.0.0.1:18788/operator/status").
+        httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/operator/status").
 
 backup_restore() ->
     Out = "/tmp/nestd-backup-" ++
@@ -268,22 +268,22 @@ container_firewall() ->
 
 http_v2_routes() ->
     {ok, {{_, 200, _}, _, Health}} =
-        httpc:request("http://127.0.0.1:18788/health"),
+        httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/health"),
     ?assert(binary:match(iolist_to_binary(Health), <<"1.3.1">>) =/= nomatch),
     {ok, {{_, 200, _}, _, Asset}} =
-        httpc:request("http://127.0.0.1:18788/assets/index.html"),
+        httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/assets/index.html"),
     ?assert(binary:match(iolist_to_binary(Asset), <<"hi">>) =/= nomatch),
     {ok, {{_, 200, _}, _, Gen}} =
-        httpc:request("http://127.0.0.1:18788/deploy/current"),
+        httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/deploy/current"),
     ?assert(binary:match(iolist_to_binary(Gen), <<"generation">>) =/= nomatch),
     {ok, {{_, 200, _}, _, Owner}} =
-        httpc:request("http://127.0.0.1:18788/fleet/owner/agent/takeover"),
+        httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/fleet/owner/agent/takeover"),
     ?assert(binary:match(iolist_to_binary(Owner), <<"nodeB">>) =/= nomatch),
     {ok, {{_, 200, _}, _, _}} = httpc:request(post,
-        {"http://127.0.0.1:18788/pubsub/room1/publish", [],
+        {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/pubsub/room1/publish", [],
          "application/json", <<"{\"message\":\"yo\"}">>}, [], []),
     {ok, {{_, 200, _}, _, Rpc}} = httpc:request(post,
-        {"http://127.0.0.1:18788/rpc/agents/http-rpc", [],
+        {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/rpc/agents/http-rpc", [],
          "application/json", <<"{\"message\":\"ping\"}">>}, [], []),
     ?assert(binary:match(iolist_to_binary(Rpc), <<"count">>) =/= nomatch).
 

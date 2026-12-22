@@ -9,8 +9,8 @@ run() ->
           integer_to_list(erlang:system_time(microsecond)),
     application:load(nestd),
     application:set_env(nestd, store_dir, Dir, [{persistent,true}]),
-    application:set_env(nestd, http_port, 18921, [{persistent,true}]),
-    application:set_env(nestd, ws_port, 18922, [{persistent,true}]),
+    application:set_env(nestd, http_port, 0, [{persistent,true}]),
+    application:set_env(nestd, ws_port, 0, [{persistent,true}]),
     application:unset_env(nestd, operator_secret),
     application:set_env(nestd, data_auth, true, [{persistent,true}]),
     _ = application:stop(nestd),
@@ -84,7 +84,7 @@ auth_default() ->
     %% unsigned operator request rejected, signed accepted
     Body = nestd_json:encode(#{args => [<<"version">>]}),
     {ok, {{_, 401, _}, _, _}} = httpc:request(
-        post, {"http://127.0.0.1:18921/operator/cli", [],
+        post, {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/operator/cli", [],
                "application/json", Body}, [], []),
     Ts = erlang:system_time(second), Nonce = <<"v9-nonce-1">>,
     Sig = nestd_auth:sign(Secret, <<"POST">>, <<"/operator/cli">>,
@@ -93,12 +93,12 @@ auth_default() ->
             {"x-nestd-nonce", binary_to_list(Nonce)},
             {"x-nestd-signature", binary_to_list(Sig)}],
     {ok, {{_, 200, _}, _, Resp}} = httpc:request(
-        post, {"http://127.0.0.1:18921/operator/cli", Hdrs,
+        post, {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/operator/cli", Hdrs,
                "application/json", Body}, [], []),
     ?assert(binary:match(list_to_binary(Resp), <<"nestd 1.3.1">>) =/= nomatch),
     %% replay rejected
     {ok, {{_, 401, _}, _, _}} = httpc:request(
-        post, {"http://127.0.0.1:18921/operator/cli", Hdrs,
+        post, {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/operator/cli", Hdrs,
                "application/json", Body}, [], []),
     ok.
 
@@ -118,8 +118,8 @@ data_auth() ->
               {"GET", "/deploy/current", ""}],
     [begin
          Req = case M of
-                   "GET" -> {"http://127.0.0.1:18921" ++ Path, []};
-                   _ -> {"http://127.0.0.1:18921" ++ Path, [],
+                   "GET" -> {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "" ++ Path, []};
+                   _ -> {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "" ++ Path, [],
                          "application/json", B}
                end,
          {ok, {{_, 401, _}, _, _}} =
@@ -127,14 +127,14 @@ data_auth() ->
      end || {M, Path, B} <- Unauth],
     %% bearer accepted, wrong bearer rejected, health open
     {ok, {{_, 200, _}, _, _}} = httpc:request(post,
-        {"http://127.0.0.1:18921/cell/agent/x/message", Bearer,
+        {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/cell/agent/x/message", Bearer,
          "application/json", "{\"message\":\"hi\"}"}, [], []),
     {ok, {{_, 401, _}, _, _}} = httpc:request(post,
-        {"http://127.0.0.1:18921/cell/agent/x/message",
+        {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/cell/agent/x/message",
          [{"Authorization", "Bearer wrong"}],
          "application/json", "{\"message\":\"hi\"}"}, [], []),
     {ok, {{_, 200, _}, _, _}} =
-        httpc:request("http://127.0.0.1:18921/health"),
+        httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/health"),
     ok.
 
 fuzz_inputs() ->
@@ -154,14 +154,14 @@ fuzz_inputs() ->
      || _ <- lists:seq(1, 1000)],
     %% HTTP garbage: daemon survives, health still ok after
     [begin
-         {ok, S} = gen_tcp:connect("127.0.0.1", 18921,
+         {ok, S} = gen_tcp:connect("127.0.0.1", nestd_http:port(),
                                    [binary, {active, false}]),
          gen_tcp:send(S, crypto:strong_rand_bytes(256)),
          gen_tcp:close(S)
      end || _ <- lists:seq(1, 50)],
     timer:sleep(300),
     {ok, {{_, 200, _}, _, _}} =
-        httpc:request("http://127.0.0.1:18921/health"),
+        httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/health"),
     %% auth verify garbage headers typed error, no crash
     {error, _} = nestd_auth:verify(<<"s">>, <<"POST">>, <<"/x">>, <<>>,
         #{<<"x-nestd-ts">> => <<"notanumber">>,

@@ -326,23 +326,37 @@ store_stale_lock() ->
     {ok, V1, v1} = nestd_store:get("lockkey"),
     Hash = integer_to_list(erlang:phash2("lockkey", 16#ffffffff), 16),
     Lock = D ++ "/.locks/" ++ Hash ++ ".lock",
+    ok = filelib:ensure_dir(Lock ++ ".x"),
     %% Dead owner (kill -9 during CAS): stolen immediately.
-    ok = filelib:ensure_dir(Lock ++ "/x"),
-    ok = file:write_file(Lock ++ "/owner", "999999 <0.99999.0> tok1\n"),
+    %% Lock is a file whose owner content is complete before
+    %% the lock becomes visible (tmp + hard link).
+    ok = file:write_file(Lock, "999999 <0.99999.0> tok1\n"),
     T0 = erlang:monotonic_time(millisecond),
     ?assertEqual({ok, V1 + 1},
                  nestd_store:put_cas("lockkey", v2, V1)),
     ?assert(erlang:monotonic_time(millisecond) - T0 < 3000),
-    %% Missing owner, old lock (crash between mkdir and owner
-    %% write): stolen after the grace age.
+    %% Empty/corrupt owner, however old: NEVER stolen by age.
+    %% Age stealing broke mutual exclusion when a holder was
+    %% descheduled (or the wall clock jumped) between lock
+    %% creation and owner write: two CAS holders ran at once
+    %% and a concurrent secrets put was lost. The contender
+    %% must wait; removing the lock unblocks it.
     {ok, V2, v2} = nestd_store:get("lockkey"),
-    ok = filelib:ensure_dir(Lock ++ "/x"),
+    ok = file:write_file(Lock, <<>>),
     Past = calendar:gregorian_seconds_to_datetime(
              calendar:datetime_to_gregorian_seconds(
-               calendar:universal_time()) - 60),
+               calendar:universal_time()) - 3600),
     ok = file:change_time(Lock, Past),
-    ?assertEqual({ok, V2 + 1},
-                 nestd_store:put_cas("lockkey", v3, V2)),
+    Self = self(),
+    _Pid = spawn(fun() ->
+                     Self ! {cas_done,
+                             nestd_store:put_cas("lockkey", v3, V2)}
+                 end),
+    receive {cas_done, Early} -> error({stolen_empty_lock, Early})
+    after 400 -> ok end,
+    ok = file:delete(Lock),
+    receive {cas_done, Done} -> ?assertEqual({ok, V2 + 1}, Done)
+    after 5000 -> error(cas_stuck_after_lock_removed) end,
     ok.
 
 concurrent_cas() ->

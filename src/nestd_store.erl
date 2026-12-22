@@ -27,10 +27,15 @@
 %%    silently aliased onto a different key (a/../b =/= a/b).
 %%  - list/1 hides in-flight / kill-9-orphaned *.tmp.* files and
 %%    the .locks directory: no ghost keys after a crash.
-%%  - Per-key lock carries an owner file (os pid + erlang pid +
-%%    token). A lock whose owner process is dead (kill -9 during
-%%    CAS) is stolen atomically via rename, so one crash cannot
-%%    wedge a key forever; a live owner is never stolen from.
+%%  - Per-key lock is a file hard-linked into place only after
+%%    its owner content (os pid + erlang pid + token) is fully
+%%    written, so a visible lock always has a complete owner:
+%%    no empty-owner window. A lock is stolen only when its
+%%    owner process is proven dead (kill -9 during CAS), never
+%%    by wall-clock age -- a clock jump or a descheduled holder
+%%    between mkdir and owner-write previously let a contender
+%%    steal a live lock, running two CAS holders at once and
+%%    losing updates (secrets_concurrent, OTP 27).
 -module(nestd_store).
 -export([dir/0, put/2, put_cas/3, get/1, delete/1, list/1,
          put_binary/2, get_binary/1]).
@@ -309,62 +314,93 @@ with_key_lock(Key, Fun) ->
     end.
 
 acquire(Lock, Token, Attempt, Deadline) ->
-    case file:make_dir(Lock) of
-        ok ->
-            Owner = filename:join(Lock, "owner"),
-            %% Starttime pins the OS pid to this process instance:
-            %% a reused pid (dead writer, new verify VM) must not
-            %% look like a live lock owner forever.
-            Info = io_lib:format("~s ~s ~s ~s~n",
-                                 [os:getpid(), pid_to_list(self()), Token,
-                                  proc_starttime(os:getpid())]),
-            case file:write_file(Owner, Info) of
-                ok -> ok;
-                {error, enoent} ->
-                    %% Lock dir was stolen/renamed between mkdir
-                    %% and owner write (holder descheduled past
-                    %% the empty-owner steal age): retry, not fatal.
-                    case erlang:monotonic_time(millisecond) >= Deadline of
-                        true -> {error, timeout};
-                        false -> acquire(Lock, Token, Attempt + 1, Deadline)
-                    end;
-                {error, R} -> _ = file:del_dir(Lock), {error, R}
-            end;
-        {error, eexist} ->
-            case maybe_steal(Lock, Token) of
+    %% Fast path: lock present -> steal-check/wait without any
+    %% file writes (100 contenders fsyncing tmp files starved
+    %% the holder). Only when the path is absent do we write
+    %% the owner tmp and hard-link it into place: link is
+    %% atomic exclusive create, and the lock is never visible
+    %% with a missing or partial owner.
+    case file:read_file_info(Lock) of
+        {ok, _} ->
+            case maybe_steal(Lock, Token, Deadline) of
                 stolen -> acquire(Lock, Token, 0, Deadline);
-                held ->
-                    case erlang:monotonic_time(millisecond) >= Deadline of
-                        true -> {error, timeout};
-                        false ->
-                            Base = min(8, 1 bsl min(Attempt, 3)),
-                            timer:sleep(Base + rand:uniform(Base)),
-                            acquire(Lock, Token, Attempt + 1, Deadline)
-                    end
+                held -> wait_retry(Lock, Token, Attempt, Deadline)
             end;
-        {error, enoent} ->
-            _ = filelib:ensure_dir(filename:join([dir(), ".locks", "x"])),
-            case erlang:monotonic_time(millisecond) >= Deadline of
-                true -> {error, timeout};
-                false -> acquire(Lock, Token, Attempt + 1, Deadline)
-            end;
+        {error, enoent} -> acquire_create(Lock, Token, Attempt,
+                                         Deadline);
         {error, R} -> {error, R}
     end.
 
+acquire_create(Lock, Token, Attempt, Deadline) ->
+    Tmp = Lock ++ ".tmp." ++ Token,
+    Info = io_lib:format("~s ~s ~s ~s~n",
+                         [os:getpid(), pid_to_list(self()), Token,
+                          proc_starttime(os:getpid())]),
+    case file:write_file(Tmp, Info) of
+        {error, enoent} ->
+            _ = filelib:ensure_dir(
+                  filename:join([dir(), ".locks", "x"])),
+            wait_retry(Lock, Token, Attempt, Deadline);
+        {error, R} -> {error, R};
+        ok ->
+            Result = file:make_link(Tmp, Lock),
+            _ = file:delete(Tmp),
+            case Result of
+                ok -> ok;
+                {error, eexist} ->
+                    wait_retry(Lock, Token, Attempt, Deadline);
+                {error, enoent} ->
+                    _ = filelib:ensure_dir(
+                          filename:join([dir(), ".locks", "x"])),
+                    wait_retry(Lock, Token, Attempt, Deadline);
+                {error, R} -> {error, R}
+            end
+    end.
+
+wait_retry(Lock, Token, Attempt, Deadline) ->
+    case erlang:monotonic_time(millisecond) >= Deadline of
+        true -> {error, timeout};
+        false ->
+            Base = min(8, 1 bsl min(Attempt, 3)),
+            timer:sleep(Base + rand:uniform(Base)),
+            acquire(Lock, Token, Attempt + 1, Deadline)
+    end.
+
 release(Lock, Token) ->
-    %% Only remove the lock if it is still ours (it may have been
-    %% stolen after a >dead-owner misjudgement; never delete a
-    %% successor's lock).
-    case read_owner(Lock) of
-        {ok, _OsPid, _ErlPid, Token, _Start} ->
-            _ = file:delete(filename:join(Lock, "owner")),
-            _ = file:del_dir(Lock),
-            ok;
+    %% Move the lock aside atomically and only delete it if it
+    %% is still ours; a successor's lock (stolen-then-reacquired
+    %% in a race) is restored, never deleted.
+    Trash = Lock ++ ".rel." ++ Token,
+    case file:rename(Lock, Trash) of
+        ok ->
+            case read_owner(Trash) of
+                {ok, _OsPid, _ErlPid, Token, _Start} ->
+                    _ = file:delete(Trash), ok;
+                _ -> restore_lock(Trash, Lock)
+            end;
+        _ -> ok
+    end.
+
+%% Put a mistakenly-moved live lock back. If a new holder has
+%% already taken the path, wait briefly for it to clear so the
+%% original holder's lock is reinstated before later contenders.
+restore_lock(Trash, Lock) ->
+    Deadline = erlang:monotonic_time(millisecond) + 200,
+    restore_lock(Trash, Lock, Deadline).
+restore_lock(Trash, Lock, Deadline) ->
+    case file:make_link(Trash, Lock) of
+        ok -> _ = file:delete(Trash), ok;
+        {error, eexist} ->
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true -> ok;
+                false -> timer:sleep(5),
+                         restore_lock(Trash, Lock, Deadline)
+            end;
         _ -> ok
     end.
 
 read_owner(Lock) ->
-    case file:read_file(filename:join(Lock, "owner")) of
+    case file:read_file(Lock) of
         {ok, Bin} ->
             case string:split(string:trim(binary_to_list(Bin)), " ", all) of
                 [OsPid, ErlPid, Token] -> {ok, OsPid, ErlPid, Token, "0"};
@@ -375,31 +411,67 @@ read_owner(Lock) ->
         _ -> error
     end.
 
-maybe_steal(Lock, Token) ->
-    Steal = case read_owner(Lock) of
-                {ok, OsPid, ErlPid, _Tok, Start} ->
-                    owner_dead(Lock, OsPid, ErlPid, Start);
-                error ->
-                    %% Holder crashed between mkdir and owner write,
-                    %% or owner file is corrupt: steal only once the
-                    %% lock is old enough that a live holder would
-                    %% certainly have written its owner file.
-                    lock_age_sec(Lock) > 2
-            end,
-    case Steal of
-        false -> held;
-        true ->
-            Trash = Lock ++ ".stale." ++ Token,
-            case file:rename(Lock, Trash) of
-                ok ->
-                    _ = file:delete(filename:join(Trash, "owner")),
-                    _ = file:del_dir(Trash),
-                    stolen;
-                _ -> held
-            end
+maybe_steal(Lock, Token, _Deadline) ->
+    %% Steal only a proven-dead owner. An unreadable/corrupt
+    %% owner is treated as held: with link-created locks it
+    %% cannot be a live holder mid-write, and age-based stealing
+    %% is exactly what broke mutual exclusion under clock jumps
+    %% and scheduler delays.
+    case read_owner(Lock) of
+        {ok, OsPid, ErlPid, OwnerToken, Start} ->
+            case owner_dead(Lock, OsPid, ErlPid, Start) andalso
+                 still_dead_owner(Lock, OwnerToken) of
+                false -> held;
+                true ->
+                    Trash = Lock ++ ".stale." ++ Token,
+                    case file:rename(Lock, Trash) of
+                        ok ->
+                            case read_owner(Trash) of
+                                {ok, _, _, OwnerToken, _} ->
+                                    _ = file:delete(Trash),
+                                    stolen;
+                                _ ->
+                                    %% Grabbed a successor's
+                                    %% live lock instead: put
+                                    %% it back, do not enter.
+                                    restore_lock(Trash, Lock),
+                                    held
+                            end;
+                        _ -> held
+                    end
+            end;
+        error -> held
+    end.
+
+%% A holder that released and exited looks exactly like a
+%% dead holder to a contender that read its owner just before
+%% release; stealing then grabs the successor's live lock and
+%% restore cascades collapse throughput. Re-read after a beat:
+%% only steal if the same token is still there and still dead
+%% (a successor has a different token; a dead holder's lock
+%% is unchanged because nobody can acquire past it).
+still_dead_owner(Lock, OwnerToken) ->
+    timer:sleep(2),
+    case read_owner(Lock) of
+        {ok, OsPid, ErlPid, OwnerToken, Start} ->
+            owner_dead(Lock, OsPid, ErlPid, Start);
+        _ -> false
     end.
 
 owner_dead(Lock, OsPid, ErlPid, Start) ->
+    case OsPid =:= os:getpid() of
+        true ->
+            %% Same VM: pid instance is ours by definition; only
+            %% the Erlang holder process matters. (Also avoids
+            %% /proc reads on every contender retry.)
+            case (catch list_to_pid(ErlPid)) of
+                Pid when is_pid(Pid) -> not is_process_alive(Pid);
+                _ -> true
+            end;
+        false -> owner_dead_other(Lock, OsPid, ErlPid, Start)
+    end.
+
+owner_dead_other(Lock, OsPid, ErlPid, Start) ->
     case filelib:is_dir("/proc") of
         false -> lock_age_sec(Lock) > 30;
         true ->

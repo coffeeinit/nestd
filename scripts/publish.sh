@@ -66,7 +66,7 @@ if [ -d .git ]; then
     run git checkout -B main
   fi
 fi
-run git add .
+run git add . ':(exclude)erl_crash.dump' ':(exclude)*.dump'
 if [ $DRY -eq 1 ]; then
   echo "DRY-RUN: git commit -m \"$MSG\" (if changes staged)"
 elif ! git diff --cached --quiet; then

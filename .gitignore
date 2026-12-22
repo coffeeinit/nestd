@@ -3,3 +3,5 @@ data/
 *.tar.tmp
 *.restore.tmp
 .env
+erl_crash.dump
+*.dump

@@ -1,4 +1,4 @@
-# Nestd vs celld — comparison (v1.0.0)
+# Nestd vs celld — comparison (generated v1.0.0, parity re-verified 1.4.0)
 
 Same-to-same BEHAVIOUR comparison against celld 0.6.3. Clean-room:
 generic concepts only, no copied code, branding, docs or product API

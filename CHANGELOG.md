@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased — security review fixes (patch 1)
+## 1.4.0 (2026-12-23) — external security review, all 14 flaws closed
+
+External review found 14 flaws; all fixed and proven by full
+`scripts/run-all.py` 7/7 on Ubuntu / OTP 27 after each patch
+(security patch 1, async activation + supervision, incremental
+persist).
+
+### Security fixes (flaws 1-7, 14)
 
 - Peer + peer-TLS frames: raw header, HMAC verified before any
   term decode, compressed ETF rejected. Wire format changed:
@@ -17,16 +24,21 @@
   default `node1` everywhere makes the audience identical).
 - Operator secret file is created 0600 before secret bytes
   are written (same for store/backup tmp files).
+- Cell claim TTL now follows `lease_ttl_ms` (was hardcoded
+  10s, so a large configured TTL expired before first renew).
+
+### Reliability fixes (flaws 8, 12, 13)
 - Router fast path never resends after a possible delivery:
-  only proven non-delivery (noproc) retries, anything else is
+  only proven non-delivery (noproc / planned stop) retries
+  (bounded), anything else is
   `{error, {outcome_unknown, _}}`. Fast-path access counts
   for LRU shed. Cell history is byte-capped
   (`cell_history_max_bytes`, default 1MiB; oversized messages
   count but store a truncated placeholder). Guest/SQLite
   output caps + total deadlines.
-- Cell claim TTL now follows `lease_ttl_ms` (was hardcoded
-  10s, so a large configured TTL expired before first renew).
-  Resident-cell cap `max_resident_cells` (default 10000)
+
+### Scale fixes (flaws 9, 9b, 10, 11)
+- Resident-cell cap `max_resident_cells` (default 10000)
   sheds LRU cells before activating a new one.
 - Async cell activation (patch 2a): first-touch claim, load,
   constructor and persist run in a per-key starter process,
@@ -65,6 +77,22 @@
   never applied. Reply still waits for durability (delta +
   watermark). SQLite backend shares the same delta/fencing
   semantics; only the snapshot copy lives in SQLite.
+  Measured: 50 x 1KB history, full state 100,559 B vs one
+  delta record 1,156 B (~87x smaller per-message write).
+
+### BREAKING changes
+
+- Peer and peer-TLS wire format changed: upgrade both ends
+  together; old and new peers cannot talk.
+- External HMAC clients must sign the full path+query and
+  include the target node id as audience (fetch it from
+  `/.well-known/nestd/health`); operators must set a unique
+  `node_id` per node.
+- Oversized cell messages count but store a truncated
+  placeholder in history (`cell_history_max_bytes`).
+- A message whose delivery outcome cannot be proven returns
+  `{error, {outcome_unknown, _}}` and is never resent by the
+  router; callers must handle that reply.
 
 ## 1.3.1 (2026-12-22) — separate subsystem suite
 

@@ -1,6 +1,6 @@
 {application, nestd,
  [{description, "Nestd: named stateful cells, Docker containers"},
-  {vsn, "1.3.1"},
+  {vsn, "1.4.0"},
   {registered, [nestd_router, nestd_queue, nestd_workflow, nestd_cron, nestd_http]},
   {mod, {nestd_app, []}},
   {applications, [kernel, stdlib, crypto, inets, ssl]},

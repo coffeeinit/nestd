@@ -14,7 +14,7 @@ output gate releases replies only after durability proof.
 No JS engine in the daemon, zero external Erlang dependencies:
 pure OTP stdlib, builds with `erlc` (rebar3 optional).
 
-Version **1.3.1 production-final** · tests **227** (18 suites in
+Version **1.4.0** · tests **227** (18 suites in
 `make test`) **+ 87 parity cases (87/87)** · test-cmds **62/62** ·
 fleet soak **3 nodes / 10,000 cells / 2,000 WS / owner-kill
 takeover** (SOAK.md) · separate per-subsystem suite
@@ -42,7 +42,7 @@ container), own names, formats, and packages.
   WebSocket, and the Erlang API.
 - **Ubuntu + Docker only**, self-hosted, no phone-home.
 
-| | celld 0.6.3 (archived) | nestd 1.3.1 |
+| | celld 0.6.3 (archived) | nestd 1.4.0 |
 |---|---|---|
 | Language / runtime | Rust + V8 isolates | Erlang/OTP actors, no V8 in daemon |
 | Unit | Durable Object (named, SQLite, alarm, WS hibernation) | cell (named `gen_statem`, SQLite/file state, alarm, hibernation ~792 B) |
@@ -51,7 +51,7 @@ container), own names, formats, and packages.
 | Durability | output gate, bucket/fleet proof | output gate + group commit (100 replies / 1 proof), bucket proof |
 | Fleet | nodes sharing one bucket, no control plane | same shape, 3-node soak proven, no phone-home |
 | Services | KV, Queues, D1, R2, Workflows, Cron, assets | KV, queue, SQL/SQLite, objects, workflow, cron, assets, pubsub, RPC |
-| Warm request | p50 1.1 ms / p99 7 ms (published) | p50 0.874 ms / p99 19.9 ms (local fsync store, 2026-12-22; not comparable) |
+| Warm request | p50 1.1 ms / p99 7 ms (published) | p50 0.632 ms (Jana's Ubuntu machine, OTP 27; p99 19.9 ms local fsync store 2026-12-22; not same-host comparable) |
 | Density | ~1,000 resident / 8 GB node (sizing) | 1,000 resident ≈ 51 MB proc mem; 10,000 cells in soak |
 | Auth | operator API mostly unauthenticated (beta) | operator + data API auth ON by default, fail closed |
 | Scope | Linux/macOS, Cloudflare API compat | Ubuntu only, Docker only, own API, engine only (no UI) |
@@ -746,7 +746,7 @@ bash scripts/publish.sh --dry-run
 CI: `.github/workflows/ci.yml` (push/PR, ubuntu-latest,
 OTP 25/26, test + parity + escript + compose validate +
 verify-docker). Tag push runs `.github/workflows/release.yml`:
-`make test`, `make parity`, escript build, `nestd-v1.3.1.zip` +
+`make test`, `make parity`, escript build, `nestd-v1.4.0.zip` +
 `.sha256`, GitHub Release. Tag must match `vsn` in
 `src/nestd.app.src`.
 

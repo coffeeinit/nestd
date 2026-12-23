@@ -223,8 +223,8 @@ cli_help_version() ->
         "object head","backup","restore"]],
     {ok, Help2} = nestd_cli:dispatch(["--help"]),
     ?assertEqual(Help, Help2),
-    ?assertEqual({ok, "nestd 1.3.1"}, nestd_cli:dispatch(version)),
-    ?assertEqual({ok, "nestd 1.3.1"}, nestd_cli:dispatch(["version"])),
+    ?assertEqual({ok, "nestd 1.4.0"}, nestd_cli:dispatch(version)),
+    ?assertEqual({ok, "nestd 1.4.0"}, nestd_cli:dispatch(["version"])),
     ok.
 
 cli_kv() ->
@@ -474,11 +474,11 @@ cli_cell_backup() ->
 
 cli_operator() ->
     Op = fun nestd_cli:operator_dispatch/1,
-    ?assertEqual({ok, <<"nestd 1.3.1">>}, Op(["version"])),
+    ?assertEqual({ok, <<"nestd 1.4.0">>}, Op(["version"])),
     {ok, Help} = Op(["help"]),
     ?assert(contains(Help, "usage: nestd")),
     {ok, Diag} = Op(["diagnose"]),
-    [?assert(contains(Diag, W)) || W <- ["nestd 1.3.1","(daemon)",
+    [?assert(contains(Diag, W)) || W <- ["nestd 1.4.0","(daemon)",
         "local CAS probe","conflict","docker socket","features:",
         "sqlite3 binary","fleet lease","deploy generation",
         "resident cells","secrets:"]],
@@ -499,7 +499,7 @@ cli_operator() ->
     {ok, ListOut} = Op(["cell","list"]),
     LJson = nestd_json:decode(ListOut),
     ?assertEqual(<<"ok">>, maps:get(<<"status">>, LJson)),
-    ?assertEqual(<<"1.3.1">>, maps:get(<<"version">>, LJson)),
+    ?assertEqual(<<"1.4.0">>, maps:get(<<"version">>, LJson)),
     ?assert(lists:member([<<"agent">>, <<"op-cell">>],
                          maps:get(<<"resident">>, LJson))),
     {ok, Logs} = Op(["logs","agent","op-cell"]),
@@ -599,9 +599,9 @@ cli_fast_subprocess() ->
                  {"NESTD_STORE_DIR", get(sepd_dir)}],
     %% Daemon mode: this VM is the daemon; fast client POSTs to it.
     {0, VOut} = sh("python3 scripts/nestd-fast.py version", DaemonEnv),
-    ?assert(contains(VOut, "nestd 1.3.1")),
+    ?assert(contains(VOut, "nestd 1.4.0")),
     {0, VOut2} = sh("bash scripts/nestd.sh version", DaemonEnv),
-    ?assert(contains(VOut2, "nestd 1.3.1")),
+    ?assert(contains(VOut2, "nestd 1.4.0")),
     {0, _} = sh("bash scripts/nestd-fast.sh kv put fastns fk fval",
                 DaemonEnv),
     {0, KvOut} = sh("python3 scripts/nestd-fast.py kv get fastns fk",
@@ -624,11 +624,11 @@ cli_fast_subprocess() ->
                               DaemonEnv),
             ?assert(contains(HelpOut, "usage: nestd")),
             {0, BinV} = sh("./bin/nestd version", []),
-            ?assert(contains(BinV, "nestd 1.3.1")),
+            ?assert(contains(BinV, "nestd 1.4.0")),
             %% NESTD_DAEMON=0 forces escript path.
             {0, Forced} = sh("python3 scripts/nestd-fast.py version",
                              [{"NESTD_DAEMON","0"} | DaemonEnv]),
-            ?assert(contains(Forced, "nestd 1.3.1")),
+            ?assert(contains(Forced, "nestd 1.4.0")),
             %% Connect-refused (no daemon on that port) falls back to
             %% standalone escript: kv put+get in a scratch store.
             Standalone = get(sepd_dir) ++ "-standalone",

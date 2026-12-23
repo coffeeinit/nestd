@@ -270,7 +270,7 @@ container_firewall() ->
 http_v2_routes() ->
     {ok, {{_, 200, _}, _, Health}} =
         httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/health"),
-    ?assert(binary:match(iolist_to_binary(Health), <<"1.3.1">>) =/= nomatch),
+    ?assert(binary:match(iolist_to_binary(Health), <<"1.4.0">>) =/= nomatch),
     {ok, {{_, 200, _}, _, Asset}} =
         httpc:request("http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/assets/index.html"),
     ?assert(binary:match(iolist_to_binary(Asset), <<"hi">>) =/= nomatch),

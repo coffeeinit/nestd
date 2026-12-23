@@ -95,7 +95,7 @@ auth_default() ->
     {ok, {{_, 200, _}, _, Resp}} = httpc:request(
         post, {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/operator/cli", Hdrs,
                "application/json", Body}, [], []),
-    ?assert(binary:match(list_to_binary(Resp), <<"nestd 1.3.1">>) =/= nomatch),
+    ?assert(binary:match(list_to_binary(Resp), <<"nestd 1.4.0">>) =/= nomatch),
     %% replay rejected
     {ok, {{_, 401, _}, _, _}} = httpc:request(
         post, {"http://127.0.0.1:" ++ integer_to_list(nestd_http:port()) ++ "/operator/cli", Hdrs,
@@ -187,4 +187,4 @@ egress_deny() ->
     ok.
 
 version_120() ->
-    ?assertEqual({ok, "nestd 1.3.1"}, nestd_cli:dispatch(version)), ok.
+    ?assertEqual({ok, "nestd 1.4.0"}, nestd_cli:dispatch(version)), ok.

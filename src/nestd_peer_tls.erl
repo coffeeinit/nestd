@@ -4,9 +4,13 @@
 %% channel every frame is additionally HMAC-SHA256 signed with a
 %% shared secret (timestamp + nonce, 30s window, replay guard),
 %% so a valid certificate alone cannot forge peer messages.
-%% Frame: <<Len:32, Term/binary>>, Term = term_to_binary(
-%% {Ts, Nonce, Body, Sig}), Body = term_to_binary(Payload),
+%% Frame: <<Len:32, Ts:64/signed, NonceLen:16, Nonce, Sig:32,
+%% Body>>, Body = term_to_binary(Payload),
 %% Sig = HMAC(secret, Ts || "." || Nonce || "." || Body).
+%% Raw header: HMAC verified BEFORE any binary_to_term, so an
+%% unauthenticated compressed-ETF frame cannot expand in
+%% memory; compressed Body is rejected too. Wire format
+%% changed in the security fix: upgrade both ends together.
 -module(nestd_peer_tls).
 -export([start_link/1, stop/1, port/1, forward/3, forward/4]).
 
@@ -181,36 +185,38 @@ encode_frame(Secret, Payload) ->
               "-", (integer_to_binary(
                       erlang:system_time(microsecond)))/binary>>,
     Sig = sign(Secret, Ts, Nonce, Body),
-    Term = term_to_binary({Ts, Nonce, Body, Sig}),
-    <<(byte_size(Term)):32, Term/binary>>.
+    Frame = <<Ts:64/signed, (byte_size(Nonce)):16, Nonce/binary,
+              Sig/binary, Body/binary>>,
+    <<(byte_size(Frame)):32, Frame/binary>>.
 
 sign(Secret, Ts, Nonce, Body) ->
     crypto:mac(hmac, sha256, Secret,
                <<(integer_to_binary(Ts))/binary, ".", Nonce/binary,
                  ".", Body/binary>>).
 
-verify_frame(Secret, Frame, Nonces) ->
-    case (catch binary_to_term(Frame, [safe])) of
-        {Ts, Nonce, Body, Sig}
-          when is_integer(Ts), is_binary(Nonce), is_binary(Body),
-               is_binary(Sig) ->
-            Now = erlang:system_time(second),
-            Expected = sign(Secret, Ts, Nonce, Body),
-            if abs(Now - Ts) > ?WINDOW_SEC -> {error, stale_timestamp};
-               true ->
-                    case byte_size(Sig) =:= byte_size(Expected) andalso
-                         crypto:hash_equals(Sig, Expected) of
-                        false -> {error, bad_signature};
-                        true ->
-                            case ets:insert_new(Nonces, {Nonce, Ts}) of
-                                false -> {error, replay};
-                                true -> decode_body(Body)
-                            end
+%% Raw header parse only; bounded nonce, exact 32-byte Sig,
+%% 30s window, nonce consumed only on a valid signature.
+verify_frame(Secret, <<Ts:64/signed, NonceLen:16, Rest/binary>>,
+             Nonces)
+  when NonceLen >= 1, NonceLen =< 128,
+       byte_size(Rest) >= NonceLen + 32 ->
+    <<Nonce:NonceLen/binary, Sig:32/binary, Body/binary>> = Rest,
+    Now = erlang:system_time(second),
+    Expected = sign(Secret, Ts, Nonce, Body),
+    if abs(Now - Ts) > ?WINDOW_SEC -> {error, stale_timestamp};
+       true ->
+            case crypto:hash_equals(Sig, Expected) of
+                false -> {error, bad_signature};
+                true ->
+                    case ets:insert_new(Nonces, {Nonce, Ts}) of
+                        false -> {error, replay};
+                        true -> decode_body(Body)
                     end
-            end;
-        _ -> {error, bad_frame}
-    end.
+            end
+    end;
+verify_frame(_Secret, _Frame, _Nonces) -> {error, bad_frame}.
 
+decode_body(<<131, 80, _/binary>>) -> {error, bad_payload};
 decode_body(Body) ->
     case (catch binary_to_term(Body, [safe])) of
         {'EXIT', _} -> {error, bad_payload};

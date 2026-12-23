@@ -88,7 +88,7 @@ auth_default() ->
                "application/json", Body}, [], []),
     Ts = erlang:system_time(second), Nonce = <<"v9-nonce-1">>,
     Sig = nestd_auth:sign(Secret, <<"POST">>, <<"/operator/cli">>,
-                          Body, Ts, Nonce),
+                          Body, Ts, Nonce, nestd_auth:audience()),
     Hdrs = [{"x-nestd-ts", integer_to_list(Ts)},
             {"x-nestd-nonce", binary_to_list(Nonce)},
             {"x-nestd-signature", binary_to_list(Sig)}],

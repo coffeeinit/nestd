@@ -39,8 +39,18 @@ def main(argv):
         except OSError:
             secret = None
     if secret:
+        # Audience = daemon node id (cross-node replay guard),
+        # from the unauthenticated health endpoint.
+        node = os.environ.get("NESTD_NODE_ID", "node1")
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/.well-known/nestd/health",
+                    timeout=2) as resp:
+                node = json.load(resp).get("node") or node
+        except Exception:
+            pass
         ts, nonce = str(int(time.time())), "cli-" + uuid.uuid4().hex
-        payload = "\n".join(["POST", "/operator/cli", ts, nonce,
+        payload = "\n".join(["POST", "/operator/cli", ts, nonce, node,
                              hashlib.sha256(body).hexdigest()])
         sig = hmac.new(secret.encode(), payload.encode(),
                        hashlib.sha256).hexdigest()

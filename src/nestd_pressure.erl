@@ -4,7 +4,8 @@
 %% 2% deadband, stale/mixed-generation samples move nothing.
 -module(nestd_pressure).
 -export([new_latch/0, latch/2, shed_count/3, rebalance/1,
-         set_drain/1, drain_token/0, readiness/3, enforce_cap/1]).
+         set_drain/1, drain_token/0, readiness/3, enforce_cap/1,
+         cap_excess/2]).
 
 new_latch() -> #{soft => false, hard => false}.
 
@@ -69,6 +70,10 @@ readiness(Node, DrainNode, Joining) ->
        Joining -> ready;
        true -> not_ready
     end.
+
+%% How many LRU cells to shed before activating one new cell
+%% so resident count stays within Cap (0 = room available).
+cap_excess(Resident, Cap) -> max(0, Resident - Cap + 1).
 
 %% Enforce residency cap: shed LRU idle cells via router.
 enforce_cap(Cap) ->

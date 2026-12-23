@@ -182,6 +182,9 @@ write_atomic_sync_file(Path, Bin) ->
             case file:open(Tmp, [write, raw, binary]) of
                 {error, Reason} -> {error, {backup_write, Reason}};
                 {ok, Fd} ->
+                    %% 0600 before any bytes land: a backup is
+                    %% sensitive data, never briefly readable.
+                    _ = file:change_mode(Tmp, 8#600),
                     Result = case file:write(Fd, Bin) of
                                  ok -> file:sync(Fd);
                                  {error, _} = E -> E
@@ -189,7 +192,6 @@ write_atomic_sync_file(Path, Bin) ->
                     _ = file:close(Fd),
                     case Result of
                         ok ->
-                            _ = file:change_mode(Tmp, 8#600),
                             case file:rename(Tmp, Path) of
                                 ok ->
                                     sync_dir(filename:dirname(Path)),

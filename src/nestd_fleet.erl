@@ -319,8 +319,14 @@ own_key(Class, Id) -> "cells/" ++ Class ++ "/" ++ Id ++ "/own".
 own_key(App, Class, Id) ->
     "apps/" ++ App ++ "/cells/" ++ Class ++ "/" ++ Id ++ "/own".
 
-claim_cell(Class, Id, Node) -> claim(own_key(Class, Id), Node, 10000).
-claim_cell(App, Class, Id, Node) -> claim(own_key(App, Class, Id), Node, 10000).
+%% Claim TTL must match renew_cell/schedule_renew
+%% (lease_ttl_ms): a hardcoded shorter claim expires before
+%% the first scheduled renew and the cell self-fences.
+claim_cell(Class, Id, Node) ->
+    claim(own_key(Class, Id), Node, lease_ttl()).
+claim_cell(App, Class, Id, Node) ->
+    claim(own_key(App, Class, Id), Node, lease_ttl()).
+lease_ttl() -> application:get_env(nestd, lease_ttl_ms, 10000).
 %% Short-TTL claim (fault-injection tests, fast takeover drills).
 claim_cell_ttl(Class, Id, Node, TtlMs) ->
     claim(own_key(Class, Id), Node, TtlMs).
@@ -328,7 +334,7 @@ claim_cell_ttl(Class, Id, Node, TtlMs) ->
 %% signal for the resident cell (router/cell renew at TTL/3).
 renew_cell(App, Class, Id, Epoch) ->
     Node = node_id(),
-    Ttl = application:get_env(nestd, lease_ttl_ms, 10000),
+    Ttl = lease_ttl(),
     Key = case App of
               "default" -> own_key(Class, Id);
               _ -> own_key(App, Class, Id)

@@ -105,6 +105,7 @@ init({Port, CertFile, KeyFile}) ->
         {false, _} -> {stop, {cert_not_found, CertFile}};
         {_, false} -> {stop, {key_not_found, KeyFile}};
         {true, true} ->
+            nestd_http:ensure_body_budget(),
             {ok, _} = application:ensure_all_started(ssl),
             Opts = [binary, {active, false}, {reuseaddr, true},
                     {ip, nestd_http:bind_ip()},
@@ -142,8 +143,39 @@ handle_conn(Sock) ->
         {ok, SslSock} ->
             Deadline = erlang:monotonic_time(millisecond) +
                 application:get_env(nestd, http_deadline_ms, 30000),
-            case recv_request(SslSock, <<>>, Deadline) of
-                {ok, Method, Path, Headers, Body} ->
+            case nestd_http:recv_request(ssl, SslSock, <<>>,
+                                         Deadline) of
+                {ok, Method, Path, Headers, Body, Reserved} ->
+                    try handle_request(SslSock, Method, Path,
+                                       Headers, Body)
+                    after nestd_http:release_body(Reserved) end;
+                {reject, {Code, CType, Resp}} ->
+                    ssl:send(SslSock,
+                             ["HTTP/1.1 ", integer_to_binary(Code),
+                              " ", nestd_http:status_text(Code),
+                              "\r\nContent-Type: ", CType,
+                              "\r\nX-Content-Type-Options: nosniff",
+                              "\r\nContent-Length: ",
+                              integer_to_binary(byte_size(Resp)),
+                              "\r\nConnection: close\r\n\r\n",
+                              Resp]);
+                {error, body_too_large} ->
+                    ssl:send(SslSock, "HTTP/1.1 413 Payload Too Large\r\n"
+                                      "Content-Length: 0\r\n"
+                                      "Connection: close\r\n\r\n");
+                {error, bad_request} ->
+                    ssl:send(SslSock, "HTTP/1.1 400 Bad Request\r\n"
+                                      "Content-Type: application/json\r\n"
+                                      "Content-Length: 21\r\n"
+                                      "Connection: close\r\n\r\n"
+                                      "{\"error\":\"bad_request\"}");
+                _ -> ok
+            end,
+            ssl:close(SslSock);
+        {error, _} -> catch ssl:close(Sock), ok
+    end.
+
+handle_request(SslSock, Method, Path, Headers, Body) ->
                     catch nestd_telemetry:inc(https_requests),
                     %% Same typed-error contract as plain HTTP:
                     %% a route exception is a JSON 400/500, never
@@ -169,78 +201,8 @@ handle_conn(Sock) ->
                               "\r\nX-Content-Type-Options: nosniff",
                               "\r\nContent-Length: ",
                               integer_to_binary(byte_size(Resp)),
-                              "\r\nConnection: close\r\n\r\n", Resp]);
-                {error, body_too_large} ->
-                    ssl:send(SslSock, "HTTP/1.1 413 Payload Too Large\r\n"
-                                      "Content-Length: 0\r\n"
-                                      "Connection: close\r\n\r\n");
-                {error, bad_request} ->
-                    ssl:send(SslSock, "HTTP/1.1 400 Bad Request\r\n"
-                                      "Content-Type: application/json\r\n"
-                                      "Content-Length: 21\r\n"
-                                      "Connection: close\r\n\r\n"
-                                      "{\"error\":\"bad_request\"}");
-                _ -> ok
-            end,
-            ssl:close(SslSock);
-        {error, _} -> catch ssl:close(Sock), ok
-    end.
+                              "\r\nConnection: close\r\n\r\n", Resp]).
 
-%% Same caps as nestd_http: 64 KiB head, max_body_bytes body,
-%% one total deadline.
-recv_request(Sock, Acc, Deadline) ->
-    case binary:split(Acc, <<"\r\n\r\n">>) of
-        [Head, Body] when byte_size(Head) =< 65536 ->
-            case nestd_http:content_length(Head) of
-                {error, bad_request} -> {error, bad_request};
-                Len -> recv_body(Sock, Head, Body, Len, Deadline)
-            end;
-        [_Head, _Body] -> {error, bad_request};
-        _ when byte_size(Acc) > 65536 -> {error, bad_request};
-        _ -> recv_more(Sock, Acc, Deadline, header)
-    end.
-recv_body(Sock, Head, Body, Len, Deadline) ->
-    MaxBody = application:get_env(nestd, max_body_bytes, 67108864),
-    Lines = binary:split(Head, <<"\r\n">>, [global]),
-    if Len > MaxBody -> {error, body_too_large};
-       length(Lines) > 101 -> {error, bad_request};
-       true ->
-           case byte_size(Body) >= Len of
-               true ->
-                   [Line | HeaderLines] = Lines,
-                   %% Identical strict grammar to plain HTTP
-                   %% (origin-form, HTTP/1.0|1.1, no obs-fold,
-                   %% no Transfer-Encoding, single Host): TLS
-                   %% must not be the laxer front door.
-                   case nestd_http:valid_request(Line, HeaderLines) of
-                       {ok, Method, Path} ->
-                           {ok, Method, Path,
-                            nestd_http:parse_headers(HeaderLines),
-                            binary:part(Body, 0, Len)};
-                       error -> {error, bad_request}
-                   end;
-               false ->
-                   case recv_chunk(Sock, Deadline) of
-                       {ok, Data} ->
-                           recv_body(Sock, Head,
-                                     <<Body/binary, Data/binary>>,
-                                     Len, Deadline);
-                       E -> E
-                   end
-           end
-    end.
-recv_more(Sock, Acc, Deadline, header) ->
-    case recv_chunk(Sock, Deadline) of
-        {ok, Data} -> recv_request(Sock, <<Acc/binary, Data/binary>>,
-                                   Deadline);
-        E -> E
-    end.
-recv_chunk(Sock, Deadline) ->
-    Remaining = Deadline - erlang:monotonic_time(millisecond),
-    case Remaining =< 0 of
-        true -> {error, timeout};
-        false -> ssl:recv(Sock, 0, min(Remaining, 5000))
-    end.
 %% -> {ok, #{cert => Path, key => Path}} | {error, openssl_not_found}
 %%    | {error, {openssl_failed, Status, Output}}
 generate_self_signed(Dir) ->

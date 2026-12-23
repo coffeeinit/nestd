@@ -44,7 +44,8 @@ run() ->
              concurrent_cas, kv_corrupt_no_resurrection,
              sql_chaos, sql_concurrent_stress,
              queue_concurrent_stress, http_fuzz_corpus,
-             http_route_errors_typed, ws_fuzz_corpus,
+             http_route_errors_typed, security_regressions,
+             ws_fuzz_corpus,
              kill9_during_writes, disk_full_typed],
     [begin io:format("v12 ~p~n", [T]), ok = ?MODULE:T() end || T <- Tests],
     io:format("v12: ~p tests pass~n", [length(Tests)]), ok.
@@ -755,6 +756,224 @@ ws_expect_close(Path, Frames) ->
     Got = ws_frames(S),
     gen_tcp:close(S),
     ?assertMatch([{8, <<1002:16>>} | _], lists:reverse(Got)),
+    ok.
+
+%% ---------------- security regressions (review flaws) ----------------
+
+hmac_hdr(Secret, Method, Path, Body, Audience) ->
+    Ts = erlang:system_time(second),
+    Nonce = <<"sec-", (integer_to_binary(
+                         erlang:unique_integer([positive])))/binary>>,
+    Sig = nestd_auth:sign(Secret, Method, Path, Body, Ts, Nonce,
+                          Audience),
+    iolist_to_binary(
+      ["x-nestd-ts: ", integer_to_binary(Ts), "\r\n",
+       "x-nestd-nonce: ", Nonce, "\r\n",
+       "x-nestd-signature: ", Sig, "\r\n"]).
+
+security_regressions() ->
+    DataSecret = list_to_binary(os:getenv("NESTD_DATA_TOKEN")),
+    %% (4) Unauthenticated large body: 401 from the headers
+    %% alone, body never sent.
+    ?assertEqual(401, status_of(raw_http(
+        <<"POST /cell/agent/x/message HTTP/1.1\r\nHost: x\r\n"
+          "Content-Length: 60000000\r\n\r\n">>))),
+    ?assertEqual(401, status_of(raw_http(
+        <<"POST /cell/agent/x/message HTTP/1.1\r\nHost: x\r\n"
+          "Authorization: Bearer <redacted>\r\n"
+          "Content-Length: 60000000\r\n\r\n">>))),
+    %% (4) Global in-flight body budget sheds with 503, then
+    %% recovers once the reservation is released.
+    application:set_env(nestd, max_inflight_body_bytes, 2048),
+    try
+        ok = nestd_http:reserve_body(2048),
+        try
+            {503, _} = http_req("PUT", "/kv/secns/k", auth_hdr(),
+                                <<"{\"value\":\"x\"}">>)
+        after nestd_http:release_body(2048) end,
+        {200, _} = http_req("PUT", "/kv/secns/k", auth_hdr(),
+                            <<"{\"value\":\"x\"}">>)
+    after
+        application:unset_env(nestd, max_inflight_body_bytes)
+    end,
+    %% (5)+(6) HMAC signs full path+query and node audience:
+    %% exact request passes auth, tampered query / other node
+    %% / query-less signature all fail.
+    Path = <<"/kv/secns/k?x=1">>,
+    Good = hmac_hdr(DataSecret, <<"GET">>, Path, <<>>,
+                    nestd_auth:audience()),
+    {200, _} = http_req("GET", "/kv/secns/k?x=1", Good, <<>>),
+    {401, _} = http_req("GET", "/kv/secns/k?x=2", Good, <<>>),
+    OtherNode = hmac_hdr(DataSecret, <<"GET">>, Path, <<>>,
+                         <<"some-other-node">>),
+    {401, _} = http_req("GET", "/kv/secns/k?x=1", OtherNode, <<>>),
+    NoQuery = hmac_hdr(DataSecret, <<"GET">>, <<"/kv/secns/k">>,
+                       <<>>, nestd_auth:audience()),
+    {401, _} = http_req("GET", "/kv/secns/k?x=1", NoQuery, <<>>),
+    %% (7) Operator secret file: concurrent first creation is
+    %% race-safe, one secret, mode 0600.
+    SavedStore = application:get_env(nestd, store_dir),
+    SavedSecretEnv = os:getenv("NESTD_OPERATOR_SECRET"),
+    SecDir = dir() ++ "-secstore",
+    os:unsetenv("NESTD_OPERATOR_SECRET"),
+    application:unset_env(nestd, operator_secret),
+    application:set_env(nestd, store_dir, SecDir,
+                        [{persistent, true}]),
+    try
+        Self = self(),
+        [spawn(fun() -> Self ! {sec, (catch nestd_auth:secret())} end)
+         || _ <- lists:seq(1, 20)],
+        Secrets = [receive {sec, S} -> S
+                   after 10000 -> error(secret_timeout) end
+                   || _ <- lists:seq(1, 20)],
+        [First | _] = Secrets,
+        ?assert(is_binary(First) andalso byte_size(First) >= 32),
+        ?assert(lists:all(fun(S) -> S =:= First end, Secrets)),
+        {ok, Info} = file:read_file_info(nestd_auth:secret_file()),
+        ?assertEqual(8#600, element(8, Info) band 8#777)
+    after
+        case SavedStore of
+            {ok, V} -> application:set_env(nestd, store_dir, V,
+                                           [{persistent, true}]);
+            undefined -> application:unset_env(nestd, store_dir)
+        end,
+        case SavedSecretEnv of
+            false -> os:unsetenv("NESTD_OPERATOR_SECRET");
+            V2 -> os:putenv("NESTD_OPERATOR_SECRET", V2)
+        end
+    end,
+    %% (8) Fast-path exit after delivery is outcome_unknown,
+    %% never a resend; stale dead entry recovers via router.
+    Counter = ets:new(sec_counter, [public, set]),
+    ets:insert(Counter, {n, 0}),
+    Fake = spawn(fun() ->
+                     receive {'$gen_call', _From, {message, _}} ->
+                             ets:update_counter(Counter, n, 1),
+                             exit(boom)
+                     end
+                 end),
+    Key = {"default", "sec8", "cell1"},
+    ets:insert(nestd_router_reg, {Key, Fake,
+                                  erlang:monotonic_time(millisecond)}),
+    ?assertMatch({error, {outcome_unknown, _}},
+                 nestd_router:send("sec8", "cell1", <<"hi">>)),
+    ?assertEqual(1, ets:lookup_element(Counter, n, 2)),
+    Dead = spawn(fun() -> ok end),
+    timer:sleep(50),
+    ets:insert(nestd_router_reg, {Key, Dead,
+                                  erlang:monotonic_time(millisecond)}),
+    {ok, S8} = nestd_router:send("sec8", "cell1", <<"hi">>),
+    ?assertEqual(1, maps:get(count, S8)),
+    ets:delete(Counter),
+    %% (12) Fast-path send stamps last access for LRU shed.
+    [{Key, _Pid, Ts1}] = ets:lookup(nestd_router_reg, Key),
+    timer:sleep(20),
+    {ok, _} = nestd_router:send("sec8", "cell1", <<"again">>),
+    [{Key, _Pid2, Ts2}] = ets:lookup(nestd_router_reg, Key),
+    ?assert(Ts2 > Ts1),
+    %% (9a) History byte cap: oversized message counts but is
+    %% stored as a placeholder; combined history stays bounded.
+    application:set_env(nestd, cell_history_max_bytes, 4096),
+    try
+        {ok, S9} = nestd_router:send(
+                     "sec9", "cell1", binary:copy(<<"y">>, 100000)),
+        ?assertEqual(1, maps:get(count, S9)),
+        [#{<<"truncated">> := true, <<"bytes">> := BigBytes}] =
+            maps:get(messages, S9),
+        ?assert(BigBytes > 100000),
+        [{ok, _} = nestd_router:send(
+                     "sec9", "cell1", binary:copy(<<"z">>, 1000))
+         || _ <- lists:seq(1, 20)],
+        {ok, S9b} = nestd_router:get_state("sec9", "cell1"),
+        ?assertEqual(21, maps:get(count, S9b)),
+        HistBytes = erlang:external_size(maps:get(messages, S9b)) +
+                    erlang:external_size(maps:get(inbox, S9b)),
+        ?assert(HistBytes =< 8192)
+    after
+        application:unset_env(nestd, cell_history_max_bytes)
+    end,
+    %% (13) Guest output cap + total deadline; sqlite output
+    %% cap with a healthy pool afterwards.
+    application:set_env(nestd, guest_max_output_bytes, 4096),
+    application:set_env(nestd, guest_exec_timeout_ms, 600),
+    try
+        Root = dir() ++ "-guestroot",
+        {ok, Guest, GPort} = nestd_guest:start_server(
+                               #{port => 0, root => Root}),
+        try
+            {ok, #{exit := 125, output := Out}} =
+                nestd_guest:exec(
+                  {"127.0.0.1", GPort},
+                  "head -c 100000 /dev/zero | tr '\\0' x"),
+            ?assert(byte_size(Out) =< 4096 + 64),
+            ?assert(binary:match(Out, <<"truncated">>) =/= nomatch),
+            T0 = erlang:monotonic_time(millisecond),
+            {ok, #{exit := 124}} =
+                nestd_guest:exec(
+                  {"127.0.0.1", GPort},
+                  "while true; do echo x; sleep 0.1; done"),
+            ?assert(erlang:monotonic_time(millisecond) - T0 < 5000)
+        after nestd_guest:stop_server(Guest) end
+    after
+        application:unset_env(nestd, guest_max_output_bytes),
+        application:unset_env(nestd, guest_exec_timeout_ms)
+    end,
+    %% (14) Claim TTL follows lease_ttl_ms, matching renew.
+    SavedTtl = application:get_env(nestd, lease_ttl_ms),
+    application:set_env(nestd, lease_ttl_ms, 3600000),
+    try
+        {ok, 1} = nestd_fleet:claim_cell(
+                    "sec14", "cell1", nestd_fleet:node_id()),
+        {ok, Owner} = nestd_fleet:owner("sec14", "cell1"),
+        Remaining = maps:get(expires_ms, Owner) -
+                    erlang:system_time(millisecond),
+        ?assert(Remaining > 3500000)
+    after
+        case SavedTtl of
+            {ok, TtlV} -> application:set_env(nestd, lease_ttl_ms,
+                                              TtlV);
+            undefined -> application:unset_env(nestd, lease_ttl_ms)
+        end,
+        nestd_store:delete("cells/sec14/cell1/own")
+    end,
+    %% (11, cap only) Resident cap sheds LRU before activating
+    %% a new cell; touched cell survives, shed cell's state
+    %% persists for reactivation.
+    application:set_env(nestd, max_resident_cells, 3),
+    try
+        {ok, _} = nestd_router:send("sec11", "a", <<"1">>),
+        timer:sleep(5),
+        {ok, _} = nestd_router:send("sec11", "b", <<"1">>),
+        timer:sleep(5),
+        {ok, _} = nestd_router:send("sec11", "a", <<"2">>),
+        timer:sleep(5),
+        {ok, _} = nestd_router:send("sec11", "c", <<"1">>),
+        timer:sleep(5),
+        {ok, _} = nestd_router:send("sec11", "d", <<"1">>),
+        Resident = nestd_router:list_resident(),
+        ?assert(length(Resident) =< 3),
+        ?assert(lists:member({"sec11", "a"}, Resident)),
+        ?assert(lists:member({"sec11", "d"}, Resident)),
+        ?assertNot(lists:member({"sec11", "b"}, Resident))
+    after
+        application:unset_env(nestd, max_resident_cells)
+    end,
+    case nestd_sqlite:available() of
+        true ->
+            application:set_env(nestd, sqlite_max_output_bytes,
+                                1024),
+            try
+                Db = dir() ++ "-sec.db",
+                ?assertEqual({error, {output_too_large, 1024}},
+                             nestd_sqlite:query(
+                               Db, "SELECT hex(randomblob(10000))")),
+                {ok, <<"1">>} = nestd_sqlite:query(Db, "SELECT 1")
+            after
+                application:unset_env(nestd,
+                                      sqlite_max_output_bytes)
+            end;
+        false -> ok
+    end,
     ok.
 
 ws_fuzz_corpus() ->

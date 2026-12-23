@@ -143,6 +143,17 @@ fleet_tcp() ->
                 {2, <<"y">>}, {3, <<"z">>}],
     ?assertEqual(Expected, nestd_fleet_proof:read_log(LeaderStore)),
     ?assertEqual(Expected, nestd_fleet_proof:read_log(FollowerStore)),
+    %% Compressed-ETF record planted in the dir log: skipped
+    %% without decode, real log intact.
+    BombFile = filename:join([Base, "follower", "log",
+                              "000000000099"]),
+    ok = file:write_file(
+           BombFile,
+           term_to_binary({1, #{seq => 99,
+                                entry => binary:copy(<<"x">>,
+                                                     100000)}},
+                          [compressed])),
+    ?assertEqual(Expected, nestd_fleet_proof:read_log(FollowerStore)),
     ok = nestd_fleet_proof:stop(Leader),
     ok = nestd_fleet_proof:stop(Follower).
 
@@ -706,6 +717,24 @@ peer_mtls_with_openssl(Openssl) ->
     %% Client trusting the wrong CA rejects the server.
     WrongCa = Good#{cacertfile := F("b-ca.pem")},
     {error, _} = nestd_peer_tls:forward(Addr, WrongCa, {echo, hello}),
+    %% Authenticated TLS, unauthenticated compressed-ETF
+    %% frame inside it: rejected from the raw header without
+    %% decode, server unharmed.
+    Bomb = term_to_binary(binary:copy(<<"x">>, 100000),
+                          [compressed]),
+    {ok, Ssl} = ssl:connect(
+                  "127.0.0.1", Port,
+                  [binary, {active, false},
+                   {certfile, F("cli-cert.pem")},
+                   {keyfile, F("cli-key.pem")},
+                   {cacertfile, F("a-ca.pem")},
+                   {verify, verify_peer},
+                   {server_name_indication, "localhost"}],
+                  10000),
+    ok = ssl:send(Ssl, <<(byte_size(Bomb)):32, Bomb/binary>>),
+    {ok, <<ReplyLen:32>>} = ssl:recv(Ssl, 4, 10000),
+    {ok, _Reply} = ssl:recv(Ssl, ReplyLen, 10000),
+    ssl:close(Ssl),
     %% Server unharmed by the rejected attempts.
     ?assertEqual({ok, {echoed, again}},
                  nestd_peer_tls:forward(Addr, Good, {echo, again})),

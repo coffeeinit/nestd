@@ -119,16 +119,63 @@ run_shell(Cmd, Root) ->
             Port = open_port({spawn_executable, Sh},
                              [{args, ["-c", Cmd]}, binary, exit_status,
                               stderr_to_stdout, {cd, Root}]),
-            collect(Port, <<>>)
+            Timeout = case application:get_env(
+                             nestd, guest_exec_timeout_ms, 10000) of
+                          I when is_integer(I), I > 0 -> I;
+                          _ -> 10000
+                      end,
+            Deadline = erlang:monotonic_time(millisecond) + Timeout,
+            collect(Port, <<>>, Deadline, max_output_bytes())
     end.
 
-collect(Port, Acc) ->
-    receive
-        {Port, {data, Data}} -> collect(Port, <<Acc/binary, Data/binary>>);
-        {Port, {exit_status, Exit}} -> {Exit, Acc}
-    after 10000 ->
-        catch port_close(Port), {124, Acc}
+%% Output is capped (guest_max_output_bytes, default 16MiB)
+%% and the 10s timeout is a total deadline, not per-chunk
+%% inactivity: a command trickling or flooding output cannot
+%% hold the handler or grow memory without bound. Over cap:
+%% kill the port program, nonzero exit, truncated marker.
+max_output_bytes() ->
+    case application:get_env(nestd, guest_max_output_bytes,
+                             16777216) of
+        I when is_integer(I), I > 0 -> I;
+        _ -> 16777216
     end.
+
+collect(Port, Acc, Deadline, Cap) ->
+    Remaining = Deadline - erlang:monotonic_time(millisecond),
+    if Remaining =< 0 ->
+           kill_port(Port), {124, Acc};
+       true ->
+           receive
+               {Port, {data, Data}} ->
+                   case byte_size(Acc) + byte_size(Data) > Cap of
+                       true ->
+                           kill_port(Port),
+                           Keep = binary:part(
+                                    <<Acc/binary, Data/binary>>,
+                                    0, Cap),
+                           {125, <<Keep/binary,
+                                   "\n__nestd_output_truncated__\n">>};
+                       false ->
+                           collect(Port,
+                                   <<Acc/binary, Data/binary>>,
+                                   Deadline, Cap)
+                   end;
+               {Port, {exit_status, Exit}} -> {Exit, Acc}
+           after Remaining ->
+               kill_port(Port), {124, Acc}
+           end
+    end.
+
+kill_port(Port) ->
+    case erlang:port_info(Port, os_pid) of
+        {os_pid, Pid} ->
+            _ = os:cmd("kill -9 " ++ integer_to_list(Pid) ++
+                       " 2>/dev/null"),
+            ok;
+        _ -> ok
+    end,
+    catch port_close(Port),
+    ok.
 
 %% Bidirectional raw relay between two sockets (active mode).
 relay(A, B) ->

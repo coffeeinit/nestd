@@ -1327,7 +1327,7 @@ run_rpc() ->
     %% {error, timeout}; the queued call still lands after
     %% resume (timeout does not cancel the cell message).
     {ok, _} = nestd_rpc:call("agents", "blocked", <<"first">>),
-    [{_, BlockedPid}] = ets:lookup(nestd_router_reg,
+    [{_, BlockedPid, _}] = ets:lookup(nestd_router_reg,
                                    {"default", Class, "blocked"}),
     true = erlang:suspend_process(BlockedPid),
     TimeoutResult = (catch nestd_rpc:call("agents", "blocked",

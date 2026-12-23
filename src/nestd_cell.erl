@@ -193,7 +193,12 @@ init_claimed(App, Class, Id, Epoch) ->
                 state => State0, activation => Activation},
     Spec = lookup_constructor(App, Class),
     case run_constructor(Spec, Context) of
-        {ok, State} ->
+        {ok, CtorState} ->
+            {HistMessages, HistInbox} =
+                trim_history(maps:get(messages, CtorState, []),
+                             maps:get(inbox, CtorState, [])),
+            State = CtorState#{messages => HistMessages,
+                            inbox => HistInbox},
             Idle = application:get_env(nestd, idle_ms, 60000),
             D = #{app => App, class => Class, id => Id,
                   state => State, idle => Idle, epoch => Epoch},
@@ -246,9 +251,13 @@ handle_event({call, From}, {message, {nestd_alarm, DeliveryId, Msg}},
     end;
 handle_event({call, From}, {message, Msg}, resident, D = #{state := S}) ->
     Cap = application:get_env(nestd, cell_history_cap, 1000),
+    Entry = history_entry(Msg),
+    {Messages, Inbox} =
+        trim_history(cap_list(maps:get(messages, S) ++ [Entry], Cap),
+                     cap_list(maps:get(inbox, S) ++ [Entry], Cap)),
     S2 = S#{count := maps:get(count, S) + 1,
-            messages := cap_list(maps:get(messages, S) ++ [Msg], Cap),
-            inbox := cap_list(maps:get(inbox, S) ++ [Msg], Cap)},
+            messages := Messages,
+            inbox := Inbox},
     D2 = D#{state := S2},
     case persist(D2) of
         ok ->
@@ -312,7 +321,11 @@ handle_event(info, alarm_fire, resident, D = #{state := S}) ->
     _ = (catch nestd_waker:delete_hint(maps:get(class, D),
                                        maps:get(id, D))),
     Cap = application:get_env(nestd, cell_history_cap, 1000),
-    S2 = S#{messages := cap_list(maps:get(messages, S) ++ [<<"alarm">>], Cap)},
+    {Messages, Inbox} =
+        trim_history(cap_list(maps:get(messages, S) ++ [<<"alarm">>],
+                              Cap),
+                     maps:get(inbox, S)),
+    S2 = S#{messages := Messages, inbox := Inbox},
     D2 = D#{state := S2}, persist(D2),
     {keep_state, D2, [{state_timeout, maps:get(idle, D), idle}]};
 handle_event(state_timeout, idle, resident, D) ->
@@ -328,8 +341,14 @@ load_state(App, Class, Id) ->
         sqlite ->
             case nestd_cell_state:load(sqlite_path(),
                                          key(App, Class, Id)) of
-                {ok, S, _Backend} -> S;
-                _ -> Default
+                {ok, S, _Backend} ->
+                    case valid_state(S) of
+                        true -> S;
+                        false -> error({corrupt_cell_state,
+                                        key(App, Class, Id)})
+                    end;
+                not_found -> Default;
+                {error, _} = E -> error(E)
             end;
         _ ->
             case nestd_fleet:read_state_guarded_app(App, Class, Id) of
@@ -399,6 +418,60 @@ schedule_renew() ->
 
 cap_list(L, Cap) when length(L) =< Cap -> L;
 cap_list(L, Cap) -> lists:nthtail(length(L) - Cap, L).
+
+%% History is bounded by bytes as well as count:
+%% cell_history_max_bytes (default 1MiB) caps the combined
+%% external size of messages+inbox, trimming oldest first.
+%% A single message larger than the cap still counts, but
+%% history stores only a small placeholder with its byte
+%% size -- never the full term, and never twice.
+history_max_bytes() ->
+    case application:get_env(nestd, cell_history_max_bytes,
+                             1048576) of
+        I when is_integer(I), I > 0 -> I;
+        _ -> 1048576
+    end.
+
+history_entry(Msg) ->
+    Size = erlang:external_size(Msg),
+    case Size > history_max_bytes() of
+        true -> #{<<"truncated">> => true, <<"bytes">> => Size};
+        false -> Msg
+    end.
+
+trim_history(Messages, Inbox) ->
+    Cap = history_max_bytes(),
+    Ms = [{erlang:external_size(E), E} || E <- Messages],
+    Is = [{erlang:external_size(E), E} || E <- Inbox],
+    MTotal = lists:sum([N || {N, _} <- Ms]),
+    ITotal = lists:sum([N || {N, _} <- Is]),
+    {Ms2, Is2} = trim_sized(Ms, Is, MTotal, ITotal, Cap),
+    {[E || {_, E} <- Ms2], [E || {_, E} <- Is2]}.
+
+%% Drop oldest from the byte-heavier list until the combined
+%% size fits; keep at least the newest entry of each list.
+trim_sized(Ms, Is, MTotal, ITotal, Cap)
+  when MTotal + ITotal =< Cap ->
+    {Ms, Is};
+trim_sized(Ms, Is, _MTotal, _ITotal, _Cap)
+  when length(Ms) =< 1, length(Is) =< 1 ->
+    %% Still over with one entry each (tiny cap / legacy huge
+    %% entries): placeholders, not dropping the newest.
+    {[{0, history_entry(E)} || {_, E} <- Ms],
+     [{0, history_entry(E)} || {_, E} <- Is]};
+trim_sized(Ms, Is, MTotal, ITotal, Cap) ->
+    case MTotal >= ITotal andalso length(Ms) > 1 of
+        true ->
+            [{N, _} | Rest] = Ms,
+            trim_sized(Rest, Is, MTotal - N, ITotal, Cap);
+        false when length(Is) > 1 ->
+            [{N, _} | Rest] = Is,
+            trim_sized(Ms, Rest, MTotal, ITotal - N, Cap);
+        false ->
+            [{N, _} | Rest] = Ms,
+            trim_sized(Rest, Is, MTotal - N, ITotal, Cap)
+    end.
+
 norm(B) when is_binary(B) -> binary_to_list(B);
 norm(A) when is_atom(A) -> atom_to_list(A);
 norm(L) when is_list(L) -> L.

@@ -1,9 +1,13 @@
 %% Cross-node peer transport: gen_tcp server/client, HMAC-signed
 %% frames (nestd_auth sign/verify, 30s window + nonce replay).
-%% Frame: <<Len:32, Term/binary>> where Term =
-%% term_to_binary({Ts, Nonce, Body, Sig}), Body = term_to_binary
-%% (Payload), Sig = nestd_auth:sign(Secret, POST, /peer, Body,
-%% Ts, Nonce). Reply frame is signed the same way.
+%% Frame: <<Len:32, Ts:64/signed, NonceLen:16, Nonce, Sig:64,
+%% Body>> where Body = term_to_binary(Payload), Sig =
+%% nestd_auth:sign(Secret, POST, /peer, Body, Ts, Nonce) (hex).
+%% The header is raw bytes: HMAC is verified BEFORE any
+%% binary_to_term, so an unauthenticated compressed-ETF frame
+%% cannot expand in memory. Compressed Body is rejected too.
+%% Reply frame is signed the same way. Wire format changed in
+%% the security fix: both ends are nestd, upgrade together.
 %% Default handler routes {cell_message, App, Class, Id, Msg} to
 %% the local nestd_router; a custom handler fun may be given.
 -module(nestd_peer).
@@ -106,25 +110,33 @@ encode_frame(Secret, Payload) ->
     Nonce = <<(integer_to_binary(erlang:unique_integer([positive])))/binary,
               "-", (integer_to_binary(erlang:system_time(microsecond)))/binary>>,
     Sig = nestd_auth:sign(Secret, <<"POST">>, <<"/peer">>, Body, Ts, Nonce),
-    Term = term_to_binary({Ts, Nonce, Body, Sig}),
-    <<(byte_size(Term)):32, Term/binary>>.
+    Frame = <<Ts:64/signed, (byte_size(Nonce)):16, Nonce/binary,
+              Sig/binary, Body/binary>>,
+    <<(byte_size(Frame)):32, Frame/binary>>.
 
-verify_frame(Secret, Frame) ->
-    case (catch binary_to_term(Frame, [safe])) of
-        {Ts, Nonce, Body, Sig} ->
-            Headers = #{<<"x-nestd-ts">> => integer_to_binary(Ts),
-                        <<"x-nestd-nonce">> => Nonce,
-                        <<"x-nestd-signature">> => Sig},
-            case nestd_auth:verify(Secret, <<"POST">>, <<"/peer">>, Body,
-                                     Headers, erlang:system_time(second)) of
-                ok ->
-                    case (catch binary_to_term(Body, [safe])) of
-                        {'EXIT', _} -> {error, bad_payload};
-                        Payload -> {ok, Payload}
-                    end;
-                E -> E
-            end;
-        _ -> {error, bad_frame}
+%% Parse the raw header only; verify HMAC (30s window + nonce
+%% replay inside nestd_auth:verify, nonce consumed only on a
+%% valid signature) before decoding Body. Nonce is bounded and
+%% Sig must be exactly the 64-byte hex HMAC.
+verify_frame(Secret, <<Ts:64/signed, NonceLen:16, Rest/binary>>)
+  when NonceLen >= 1, NonceLen =< 128,
+       byte_size(Rest) >= NonceLen + 64 ->
+    <<Nonce:NonceLen/binary, Sig:64/binary, Body/binary>> = Rest,
+    Headers = #{<<"x-nestd-ts">> => integer_to_binary(Ts),
+                <<"x-nestd-nonce">> => Nonce,
+                <<"x-nestd-signature">> => Sig},
+    case nestd_auth:verify(Secret, <<"POST">>, <<"/peer">>, Body,
+                             Headers, erlang:system_time(second)) of
+        ok -> decode_body(Body);
+        E -> E
+    end;
+verify_frame(_Secret, _Frame) -> {error, bad_frame}.
+
+decode_body(<<131, 80, _/binary>>) -> {error, bad_payload};
+decode_body(Body) ->
+    case (catch binary_to_term(Body, [safe])) of
+        {'EXIT', _} -> {error, bad_payload};
+        Payload -> {ok, Payload}
     end.
 
 recv_frame(Sock) -> recv_frame(Sock, 5000).

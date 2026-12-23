@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased — security review fixes (patch 1)
+
+- Peer + peer-TLS frames: raw header, HMAC verified before any
+  term decode, compressed ETF rejected. Wire format changed:
+  both ends are nestd, upgrade together. Stored terms
+  (cell state, bucket, fleet log) decode `[safe]` with size
+  caps; corrupt data is an explicit error, never empty state.
+- HTTP/TLS: header-stage pre-auth (Bearer/missing credential
+  rejected before the body is read) + global in-flight body
+  budget `max_inflight_body_bytes` (default 256MiB, excess
+  503). HMAC now signs the full path+query and the node id as
+  audience: external HMAC clients must sign path+query and
+  include the target node id (from `/.well-known/nestd/health`),
+  and operators must set a unique `node_id` per node (the
+  default `node1` everywhere makes the audience identical).
+- Operator secret file is created 0600 before secret bytes
+  are written (same for store/backup tmp files).
+- Router fast path never resends after a possible delivery:
+  only proven non-delivery (noproc) retries, anything else is
+  `{error, {outcome_unknown, _}}`. Fast-path access counts
+  for LRU shed. Cell history is byte-capped
+  (`cell_history_max_bytes`, default 1MiB; oversized messages
+  count but store a truncated placeholder). Guest/SQLite
+  output caps + total deadlines.
+- Cell claim TTL now follows `lease_ttl_ms` (was hardcoded
+  10s, so a large configured TTL expired before first renew).
+  Resident-cell cap `max_resident_cells` (default 10000)
+  sheds LRU cells before activating a new one.
+- Deferred to patch 2: incremental cell persist, async cell
+  activation, `nestd_cell_sup` supervisor wiring (resident
+  cap is enforced and a crashed cell reactivates on next
+  message from persisted state, but cells are not
+  supervisor-restarted today).
+
 ## 1.3.1 (2026-12-22) — separate subsystem suite
 
 - `scripts/test-separate.sh`: 20 subsystems, fresh process/store/

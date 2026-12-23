@@ -22,7 +22,15 @@ store_dir: data
 idle_ms: 60000
 lease_ttl_ms: 10000
 assets_dir: assets
+# MUST be unique per node in multi-node deployments: it is the
+# HMAC audience, and the default makes cross-node replay
+# protection moot.
 node_id: node1
+# max_inflight_body_bytes: 268435456  # global body budget, 503 over
+# cell_history_max_bytes: 1048576     # messages+inbox byte cap
+# max_resident_cells: 10000           # LRU shed over this
+# guest_max_output_bytes: 16777216
+# sqlite_max_output_bytes: 67108864
 # Bucket fleet mode (SeaweedFS via docker-compose.yml)
 # store_backend: bucket
 # bucket_endpoint: http://seaweedfs:8333

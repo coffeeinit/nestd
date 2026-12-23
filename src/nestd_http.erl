@@ -11,7 +11,9 @@
 -module(nestd_http).
 -behaviour(gen_server).
 -export([start_link/0, port/0, bind_ip/0, route/4, status_text/1,
-         valid_request/2, parse_headers/1, content_length/1]).
+         valid_request/2, parse_headers/1, content_length/1,
+         recv_request/4, preauth/3, reserve_body/1,
+         release_body/1, ensure_body_budget/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2]).
 
@@ -43,6 +45,7 @@ bind_ip() ->
                   {ok, Addr} -> Addr; _ -> {127, 0, 0, 1} end
     end.
 init([]) ->
+    ensure_body_budget(),
     {ok, Listen} = gen_tcp:listen(configured_port(), [binary, {active, false},
                                            {ip, bind_ip()},
                                            {reuseaddr, true}, {packet, raw},
@@ -75,22 +78,11 @@ conn_count(Delta) ->
 handle_conn(Sock) ->
     T0 = erlang:monotonic_time(millisecond),
     Deadline = T0 + application:get_env(nestd, http_deadline_ms, 30000),
-    case recv_request(Sock, <<>>, Deadline) of
-        {ok, Method, Path, Headers, Body} ->
-            catch nestd_telemetry:inc(http_requests),
-            {Code, CType, Resp} =
-                try route(Method, Path, Headers, Body) of
-                    {C, T, R} when is_integer(C), is_binary(R) -> {C, T, R};
-                    _ -> json(500, #{error => <<"internal">>})
-                catch throw:bad_json ->
-                          json(400, #{error => <<"invalid_json">>});
-                      _:_ -> json(500, #{error => <<"internal">>})
-                end,
-            Route = hd(segments(hd(binary:split(Path, <<"?">>))) ++ [<<>>]),
-            catch nestd_telemetry:inc({http_route, Route, Code}),
-            catch nestd_telemetry:observe(
-                    http_duration_ms,
-                    erlang:monotonic_time(millisecond) - T0),
+    case recv_request(gen_tcp, Sock, <<>>, Deadline) of
+        {ok, Method, Path, Headers, Body, Reserved} ->
+            try handle_request(Sock, Method, Path, Headers, Body, T0)
+            after release_body(Reserved) end;
+        {reject, {Code, CType, Resp}} ->
             gen_tcp:send(Sock, ["HTTP/1.1 ", integer_to_binary(Code),
                                 " ", status_text(Code),
                                 "\r\nContent-Type: ", CType,
@@ -111,54 +103,251 @@ handle_conn(Sock) ->
     end,
     gen_tcp:close(Sock).
 
+handle_request(Sock, Method, Path, Headers, Body, T0) ->
+            catch nestd_telemetry:inc(http_requests),
+            {Code, CType, Resp} =
+                try route(Method, Path, Headers, Body) of
+                    {C, T, R} when is_integer(C), is_binary(R) -> {C, T, R};
+                    _ -> json(500, #{error => <<"internal">>})
+                catch throw:bad_json ->
+                          json(400, #{error => <<"invalid_json">>});
+                      _:_ -> json(500, #{error => <<"internal">>})
+                end,
+            Route = hd(segments(hd(binary:split(Path, <<"?">>))) ++ [<<>>]),
+            catch nestd_telemetry:inc({http_route, Route, Code}),
+            catch nestd_telemetry:observe(
+                    http_duration_ms,
+                    erlang:monotonic_time(millisecond) - T0),
+            gen_tcp:send(Sock, ["HTTP/1.1 ", integer_to_binary(Code),
+                                " ", status_text(Code),
+                                "\r\nContent-Type: ", CType,
+                                "\r\nX-Content-Type-Options: nosniff",
+                                "\r\nContent-Length: ",
+                                integer_to_binary(byte_size(Resp)),
+                                "\r\nConnection: close\r\n\r\n", Resp]).
+
 %% Separate header cap (64 KiB) and body cap (max_body_bytes),
 %% one total deadline for head+body (slow-loris bounded).
-recv_request(Sock, Acc, Deadline) ->
+%% Shared by plain HTTP and TLS (Transport = gen_tcp | ssl):
+%% header-stage pre-auth and the global in-flight body budget
+%% must behave identically on both front doors.
+%%
+%% recv_request/4 -> {ok, Method, Path, Headers, Body, Reserved}
+%%   | {reject, {Code, CType, Resp}} | {error, Reason}.
+%% Reserved bytes stay charged to the budget until the caller
+%% releases them after the response (release_body/1).
+recv_request(Transport, Sock, Acc, Deadline) ->
     case binary:split(Acc, <<"\r\n\r\n">>) of
         [Head, Body] when byte_size(Head) =< 65536 ->
             case content_length(Head) of
                 {error, bad_request} -> {error, bad_request};
-                Len -> recv_body(Sock, Head, Body, Len, Deadline)
+                Len -> recv_head(Transport, Sock, Head, Body, Len,
+                                 Deadline)
             end;
         [_Head, _Body] -> {error, bad_request};
         _ when byte_size(Acc) > 65536 -> {error, bad_request};
-        _ -> recv_more(Sock, Acc, Deadline, header)
+        _ -> recv_more(Transport, Sock, Acc, Deadline)
     end.
-recv_body(Sock, Head, Body, Len, Deadline) ->
+
+%% Grammar, pre-auth and budget are all decided from the head,
+%% before a single body byte is read beyond what already
+%% arrived with it.
+recv_head(Transport, Sock, Head, Body, Len, Deadline) ->
     MaxBody = application:get_env(nestd, max_body_bytes, 67108864),
     Lines = binary:split(Head, <<"\r\n">>, [global]),
     if Len > MaxBody -> {error, body_too_large};
        length(Lines) > 101 -> {error, bad_request};
        true ->
-           case byte_size(Body) >= Len of
-               true ->
-                   [Line | HeaderLines] = Lines,
-                   case valid_request(Line, HeaderLines) of
-                       {ok, Method, Path} ->
-                           {ok, Method, Path, parse_headers(HeaderLines),
-                            binary:part(Body, 0, Len)};
-                       error -> {error, bad_request}
-                   end;
-               false ->
-                   case recv_chunk(Sock, Deadline) of
-                       {ok, Data} ->
-                           recv_body(Sock, Head, <<Body/binary, Data/binary>>,
-                                     Len, Deadline);
-                       E -> E
+           [Line | HeaderLines] = Lines,
+           case valid_request(Line, HeaderLines) of
+               error -> {error, bad_request};
+               {ok, Method, Path} ->
+                   Headers = parse_headers(HeaderLines),
+                   case preauth(Method, Path, Headers) of
+                       {reject, _} = Reject -> Reject;
+                       ok ->
+                           case reserve_body(Len) of
+                               {error, shed} ->
+                                   {reject, json(503,
+                                                 #{error =>
+                                                       <<"shed">>})};
+                               ok ->
+                                   recv_body(Transport, Sock, Method,
+                                             Path, Headers, Body, Len,
+                                             Deadline)
+                           end
                    end
            end
     end.
-recv_more(Sock, Acc, Deadline, header) ->
-    case recv_chunk(Sock, Deadline) of
-        {ok, Data} -> recv_request(Sock, <<Acc/binary, Data/binary>>, Deadline);
+
+recv_body(_Transport, _Sock, Method, Path, Headers, Body, Len,
+          _Deadline) when byte_size(Body) >= Len ->
+    {ok, Method, Path, Headers, binary:part(Body, 0, Len), Len};
+recv_body(Transport, Sock, Method, Path, Headers, Body, Len,
+          Deadline) ->
+    case recv_chunk(Transport, Sock, Deadline) of
+        {ok, Data} ->
+            recv_body(Transport, Sock, Method, Path, Headers,
+                      <<Body/binary, Data/binary>>, Len, Deadline);
+        {error, _} = E ->
+            release_body(Len), E
+    end.
+
+recv_more(Transport, Sock, Acc, Deadline) ->
+    case recv_chunk(Transport, Sock, Deadline) of
+        {ok, Data} ->
+            recv_request(Transport, Sock,
+                         <<Acc/binary, Data/binary>>, Deadline);
         E -> E
     end.
-recv_chunk(Sock, Deadline) ->
+recv_chunk(Transport, Sock, Deadline) ->
     Remaining = Deadline - erlang:monotonic_time(millisecond),
     case Remaining =< 0 of
         true -> {error, timeout};
-        false -> gen_tcp:recv(Sock, 0, min(Remaining, 5000))
+        false -> Transport:recv(Sock, 0, min(Remaining, 5000))
     end.
+
+%% --- header-stage pre-auth -----------------------------------
+%% HMAC needs the body hash, so a plausible HMAC request is
+%% let through to the budget + full verify in route/4. What
+%% can be decided from headers alone is decided here, before
+%% the body is read: public routes pass, Bearer credentials
+%% are checked exactly as route/4 checks them, and a request
+%% with no usable credential on an auth-required route is
+%% 401/403 at the head. This mirrors route/4 exactly:
+%% health + assets GET public, /operator/* under
+%% auth_required (legacy HMAC fallback included), everything
+%% else (incl. /metrics) under data_auth_required.
+preauth(Method, Path0, Headers) ->
+    [Path | _] = binary:split(Path0, <<"?">>),
+    Segs = segments(Path),
+    case {Method, Path} of
+        {<<"GET">>, <<"/health">>} -> ok;
+        {<<"GET">>, <<"/.well-known/nestd/health">>} -> ok;
+        _ ->
+            case Segs of
+                [<<"assets">> | _] when Method =:= <<"GET">> -> ok;
+                [<<"operator">> | _] ->
+                    operator_preauth(Headers);
+                _ -> data_preauth(Method, Segs, Headers)
+            end
+    end.
+
+data_preauth(Method, Segs, Headers) ->
+    case nestd_auth:data_auth_required() of
+        false -> ok;
+        true ->
+            Required = nestd_auth:required_role(Method, Segs),
+            case nestd_auth:bearer_role(Headers) of
+                {ok, Role} ->
+                    case nestd_auth:role_at_least(Role, Required) of
+                        true -> ok;
+                        false -> {reject, forbidden(Required)}
+                    end;
+                invalid -> {reject, unauthorized()};
+                none ->
+                    case hmac_plausible(Headers) of
+                        true -> ok;
+                        false -> {reject, unauthorized()}
+                    end
+            end
+    end.
+
+operator_preauth(Headers) ->
+    case nestd_auth:auth_required() of
+        false -> ok;
+        true ->
+            case nestd_auth:bearer_role(Headers) of
+                {ok, Role} ->
+                    case nestd_auth:role_at_least(Role, operator) of
+                        true -> ok;
+                        false -> {reject, forbidden(operator)}
+                    end;
+                _ ->
+                    %% No/invalid Bearer: route/4 still tries
+                    %% HMAC (role credentials, then the legacy
+                    %% operator secret), so only a request with
+                    %% no plausible HMAC headers is dead here.
+                    case hmac_plausible(Headers) of
+                        true -> ok;
+                        false -> {reject, unauthorized()}
+                    end
+            end
+    end.
+
+unauthorized() -> json(401, #{error => <<"unauthorized">>}).
+forbidden(Required) ->
+    json(403, #{error => <<"forbidden">>,
+                required_role => atom_to_binary(Required, utf8)}).
+
+%% All three HMAC headers present and the timestamp inside
+%% the 30s window: anything else fails verify/7 regardless of
+%% the body, so it can fail here without reading the body.
+hmac_plausible(Headers) ->
+    Ts = maps:get(<<"x-nestd-ts">>, Headers, none),
+    Nonce = maps:get(<<"x-nestd-nonce">>, Headers, none),
+    Sig = maps:get(<<"x-nestd-signature">>, Headers, none),
+    case {Ts, Nonce, Sig} of
+        {none, _, _} -> false;
+        {_, none, _} -> false;
+        {_, _, none} -> false;
+        _ ->
+            case (catch binary_to_integer(Ts)) of
+                I when is_integer(I) ->
+                    abs(erlang:system_time(second) - I) =< 30;
+                _ -> false
+            end
+    end.
+
+%% --- global in-flight body budget -----------------------------
+%% Total Content-Length reserved across all connections
+%% (HTTP + TLS), charged before the body is read and released
+%% after the response on every path. Bounds body memory no
+%% matter how many connections present large bodies, HMAC or
+%% not. max_inflight_body_bytes, default 256MiB; excess is
+%% 503 shed. The per-request max_body_bytes is unchanged.
+ensure_body_budget() ->
+    case ets:info(nestd_http_body_budget) of
+        undefined ->
+            Heir = case whereis(nestd_sup) of
+                       undefined -> [];
+                       Sup -> [{heir, Sup, body_budget}]
+                   end,
+            try ets:new(nestd_http_body_budget,
+                        [named_table, public] ++ Heir), ok
+            catch _:_ -> ok end;
+        _ -> ok
+    end.
+
+reserve_body(0) -> ok;
+reserve_body(Len) ->
+    ensure_body_budget(),
+    Max = case application:get_env(nestd,
+                                   max_inflight_body_bytes,
+                                   268435456) of
+              I when is_integer(I), I > 0 -> I;
+              _ -> 268435456
+          end,
+    New = ets:update_counter(nestd_http_body_budget, inflight,
+                             Len, {inflight, 0}),
+    case New > Max of
+        true ->
+            release_body(Len),
+            {error, shed};
+        false -> ok
+    end.
+
+release_body(0) -> ok;
+release_body(Len) ->
+    case ets:info(nestd_http_body_budget) of
+        undefined -> ok;
+        _ ->
+            _ = (catch ets:update_counter(
+                         nestd_http_body_budget, inflight,
+                         {2, -Len, 0, 0}, {inflight, 0})),
+            ok
+    end.
+
 %% Strict request grammar. Anything else is a 400 before
 %% routing/auth: no absolute-form, no control bytes, no
 %% obs-fold, no Transfer-Encoding (chunked unsupported; TE+CL
@@ -252,7 +441,7 @@ route(<<"GET">>, Path0, Headers, Body) ->
         <<"/health">> -> health_body();
         <<"/.well-known/nestd/health">> -> health_body();
         <<"/metrics">> ->
-            case data_auth(<<"GET">>, <<"/metrics">>, [<<"metrics">>],
+            case data_auth(<<"GET">>, Path0, [<<"metrics">>],
                            Headers, Body) of
                 {error, Resp} -> Resp;
                 ok -> metrics_body()
@@ -263,7 +452,7 @@ route(Method, Path0, Headers, Body) -> route_general(Method, Path0, Headers, Bod
 health_body() ->
     json(200, #{status => <<"ok">>, service => <<"nestd">>,
                 version => list_to_binary(version()),
-                node => list_to_binary(nestd_fleet:node_id())}).
+                node => nestd_auth:audience()}).
 route_general(Method, Path0, Headers, Body) ->
     [Path | _] = binary:split(Path0, <<"?">>),
     Segs = segments(Path),
@@ -286,9 +475,10 @@ route_segs(Method, Path, Path0, Segs, Headers, Body) ->
                 {error, traversal} -> json(403, #{error => <<"traversal">>});
                 _ -> json(404, #{error => <<"not_found">>})
             end;
-        [<<"operator">> | _] -> operator(Method, Path, Headers, Body);
+        [<<"operator">> | _] ->
+            operator(Method, Path, Path0, Headers, Body);
         _ ->
-            case data_auth(Method, Path, Segs, Headers, Body) of
+            case data_auth(Method, Path0, Segs, Headers, Body) of
                 {error, Resp} -> Resp;
                 ok -> guarded_route(Method, Segs, Path0, Body)
             end
@@ -332,7 +522,9 @@ guarded_route(Method, Segs, Path0, Body) ->
     end.
 %% RBAC: valid credential below the route's required role is
 %% 403 forbidden; missing/invalid credential is generic 401
-%% (no oracle for which check failed).
+%% (no oracle for which check failed). Path is the full
+%% request target including the query string: HMAC clients
+%% sign path+query, so a tampered query fails the signature.
 data_auth(Method, Path, Segs, Headers, Body) ->
     case nestd_auth:data_auth_required() of
         false -> ok;
@@ -351,11 +543,11 @@ data_auth(Method, Path, Segs, Headers, Body) ->
                     {error, json(401, #{error => <<"unauthorized">>})}
             end
     end.
-operator(Method, Path, Headers, Body) ->
+operator(Method, Path, Path0, Headers, Body) ->
     case nestd_auth:auth_required() of
         false -> operator_run(Method, Path, Body, admin);
         true ->
-            case nestd_auth:role(Headers, Method, Path, Body) of
+            case nestd_auth:role(Headers, Method, Path0, Body) of
                 {ok, Role} ->
                     case nestd_auth:role_at_least(Role, operator) of
                         true -> operator_run(Method, Path, Body, Role);
@@ -366,8 +558,9 @@ operator(Method, Path, Headers, Body) ->
                     %% Legacy operator-secret HMAC = admin.
                     Secret = nestd_auth:secret(),
                     Now = erlang:system_time(second),
-                    case nestd_auth:verify(Secret, Method, Path, Body,
-                                           Headers, Now) of
+                    case nestd_auth:verify(Secret, Method, Path0, Body,
+                                           Headers, Now,
+                                           nestd_auth:audience()) of
                         ok -> operator_run(Method, Path, Body, admin);
                         {error, _Reason} ->
                             json(401, #{error => <<"unauthorized">>})

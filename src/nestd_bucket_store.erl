@@ -7,6 +7,11 @@
 -module(nestd_bucket_store).
 -export([claim/4, put_cas/4, get/2, delete/2, diagnose/1]).
 
+%% Stored values are capped at the default max_body_bytes;
+%% compressed ETF is rejected outright (it expands far beyond
+%% its stored size) and decode is [safe] (no new atoms/funs).
+-define(MAX_STORED_BYTES, 67108864).
+
 %% claim(Cfg, Key, Value, none | {etag, ETag})
 %%   -> {ok, ETag} | {error, conflict} | {error, ambiguous, _}
 claim(Cfg, Key, Value, Condition) ->
@@ -24,13 +29,22 @@ put_cas(Cfg, Key, Value, Condition) -> claim(Cfg, Key, Value, Condition).
 get(Cfg, Key) ->
     case nestd_s3:get(Cfg, Key) of
         {ok, ETag, Body} ->
-            try {ok, ETag, binary_to_term(Body)}
-            catch _:_ -> {error, {corrupt_value, Key}}
+            case decode_stored(Body) of
+                {ok, Value} -> {ok, ETag, Value};
+                error -> {error, {corrupt_value, Key}}
             end;
         Other -> Other
     end.
 
 delete(Cfg, Key) -> nestd_s3:delete(Cfg, Key).
+
+decode_stored(Body) when byte_size(Body) > ?MAX_STORED_BYTES ->
+    error;
+decode_stored(<<131, 80, _/binary>>) -> error;
+decode_stored(Body) ->
+    try {ok, binary_to_term(Body, [safe])}
+    catch _:_ -> error
+    end.
 
 %% Full probe of the conditional-write contract fleet safety
 %% depends on, against a throwaway key (always cleaned up):

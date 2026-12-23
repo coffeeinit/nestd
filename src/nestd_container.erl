@@ -444,7 +444,7 @@ exec_instance(Inst, Cmd) ->
             %% Capture the exit code like the docker backend:
             %% nonzero is {error,{exec_failed,Code,Out,_}}, never
             %% a silent {ok,_} (SEP-C).
-            Wrapped = "cd " ++ Root ++ " && ( " ++ Shell ++
+            Wrapped = "cd " ++ shell_quote(Root) ++ " && ( " ++ Shell ++
                       " ) 2>&1; printf '\\n__NESTD_EXIT__:%s\\n' \"$?\"",
             Out = list_to_binary(os:cmd(Wrapped)),
             case binary:split(Out, <<"\n__NESTD_EXIT__:">>) of
@@ -460,6 +460,10 @@ exec_instance(Inst, Cmd) ->
                 _ -> {ok, Out}
             end
     end.
+
+%% Single-quote a path for /bin/sh: embedded ' becomes '\''.
+shell_quote(S) ->
+    "'" ++ lists:flatmap(fun($') -> "'\\''"; (C) -> [C] end, S) ++ "'".
 
 file_put_instance(Inst, Path, Bin) ->
     case is_docker(Inst) of

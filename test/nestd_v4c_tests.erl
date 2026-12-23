@@ -16,7 +16,8 @@ run() ->
     application:set_env(nestd, cell_state_backend, term, [{persistent,true}]),
     {ok, _} = application:ensure_all_started(nestd),
     {ok, _} = application:ensure_all_started(inets),
-    Tests = [cell_state_sqlite, peer_routing, bucket_store_cas,
+    Tests = [cell_state_sqlite, peer_routing, peer_security,
+             stored_term_security, bucket_store_cas,
              output_gate, queue_batch_visibility, workflow_signal,
              cron_expr, kv_pagination, sql_tx_index,
              objects_multipart_range, agent_streaming, container_config_gen,
@@ -97,6 +98,133 @@ peer_routing() ->
     ?assertEqual(1, maps:get(count, NestState)),
     nestd_peer:stop(PeerA), nestd_peer:stop(PeerB),
     nestd_peer:stop(PeerC).
+
+%% --- Peer frame security: no decode before HMAC ---
+peer_security() ->
+    Secret = <<"peer-secret">>,
+    Self = self(),
+    Handler = fun(P) -> Self ! {peer_handler, P}, {echoed, P} end,
+    {ok, Peer, Port} = nestd_peer:start_link(
+                         #{port => 0, secret => Secret,
+                           handler => Handler}),
+    %% Unauthenticated compressed-ETF frame: rejected from the
+    %% raw header, handler never runs, server stays up.
+    Bomb = term_to_binary(binary:copy(<<"x">>, 100000),
+                          [compressed]),
+    {ok, S1} = gen_tcp:connect("127.0.0.1", Port,
+                               [binary, {active, false}]),
+    ok = gen_tcp:send(S1, <<(byte_size(Bomb)):32, Bomb/binary>>),
+    {ok, <<ReplyLen:32>>} = gen_tcp:recv(S1, 4, 5000),
+    {ok, _Reply} = gen_tcp:recv(S1, ReplyLen, 5000),
+    gen_tcp:close(S1),
+    receive {peer_handler, _} -> error(handler_ran_on_bomb)
+    after 100 -> ok end,
+    %% Validly signed frame whose Body is compressed ETF:
+    %% signature passes, body still rejected without decode.
+    Ts = erlang:system_time(second),
+    Nonce = <<"sec-nonce-1">>,
+    Sig = nestd_auth:sign(Secret, <<"POST">>, <<"/peer">>, Bomb,
+                          Ts, Nonce),
+    Frame = <<Ts:64/signed, (byte_size(Nonce)):16, Nonce/binary,
+              Sig/binary, Bomb/binary>>,
+    {ok, S2} = gen_tcp:connect("127.0.0.1", Port,
+                               [binary, {active, false}]),
+    ok = gen_tcp:send(S2, <<(byte_size(Frame)):32, Frame/binary>>),
+    {ok, <<ReplyLen2:32>>} = gen_tcp:recv(S2, 4, 5000),
+    {ok, _Reply2} = gen_tcp:recv(S2, ReplyLen2, 5000),
+    gen_tcp:close(S2),
+    receive {peer_handler, _} -> error(handler_ran_on_signed_bomb)
+    after 100 -> ok end,
+    %% Valid frame still round-trips; wrong secret rejected.
+    ?assertEqual({ok, {echoed, {echo, 9}}},
+                 nestd_peer:forward({"127.0.0.1", Port}, Secret,
+                                    {echo, 9})),
+    receive {peer_handler, {echo, 9}} -> ok
+    after 1000 -> error(handler_not_ran) end,
+    ?assertEqual({error, bad_signature},
+                 nestd_peer:forward({"127.0.0.1", Port},
+                                    <<"wrong">>, {echo, 10})),
+    nestd_peer:stop(Peer).
+
+%% --- Stored terms: [safe], no compressed, corrupt is explicit ---
+stored_term_security() ->
+    Db = tmp("secstate") ++ ".db",
+    TermFile = Db ++ ".term",
+    Bomb = term_to_binary(#{<<"k">> => binary:copy(<<"x">>, 100000)},
+                          [compressed]),
+    %% Compressed term file: load and save both refuse, file
+    %% is not silently reset to an empty map.
+    ok = filelib:ensure_dir(TermFile),
+    ok = file:write_file(TermFile, Bomb),
+    ?assertMatch({error, {corrupt_value, _}},
+                 nestd_cell_state:load(Db, "k", #{backend => term})),
+    ?assertMatch({error, {corrupt_value, _}},
+                 nestd_cell_state:save(Db, "k", #{a => 1},
+                                       #{backend => term})),
+    ?assertEqual({ok, Bomb}, file:read_file(TermFile)),
+    %% Garbage and unsafe (new-atom) terms are corrupt, not
+    %% empty. Hand-built ETF map with an atom that does not
+    %% exist in this VM: [safe] must refuse to create it.
+    ok = file:write_file(TermFile, <<"garbage">>),
+    ?assertMatch({error, {corrupt_value, _}},
+                 nestd_cell_state:load(Db, "k", #{backend => term})),
+    AtomName = <<"zz_sec_new_atom_",
+                 (integer_to_binary(
+                    erlang:unique_integer([positive])))/binary>>,
+    NewAtomEtf = <<131, 116, 0, 0, 0, 1,
+                   100, (byte_size(AtomName)):16, AtomName/binary,
+                   97, 1>>,
+    ok = file:write_file(TermFile, NewAtomEtf),
+    ?assertMatch({error, {corrupt_value, _}},
+                 nestd_cell_state:load(Db, "k", #{backend => term})),
+    %% Non-map term file is corrupt too.
+    ok = file:write_file(TermFile, term_to_binary([1, 2, 3])),
+    ?assertMatch({error, {corrupt_value, _}},
+                 nestd_cell_state:load(Db, "k", #{backend => term})),
+    %% SQLite corrupt value: explicit error, never a crash or
+    %% a silent fresh state.
+    case nestd_sqlite:available() of
+        true ->
+            {ok, sqlite} = nestd_cell_state:save(
+                             Db, "k", #{count => 1},
+                             #{backend => sqlite}),
+            {ok, _} = nestd_sqlite:exec_batch(
+                        Db, ["UPDATE cell_state SET v='"
+                             ++ binary_to_list(base64:encode(Bomb))
+                             ++ "' WHERE k='k'"]),
+            ?assertEqual({error, {corrupt_value, "k"}},
+                         nestd_cell_state:load(
+                           Db, "k", #{backend => sqlite})),
+            {ok, _} = nestd_sqlite:exec_batch(
+                        Db, ["UPDATE cell_state SET v='!!!' "
+                             "WHERE k='k'"]),
+            ?assertEqual({error, {corrupt_value, "k"}},
+                         nestd_cell_state:load(
+                           Db, "k", #{backend => sqlite}));
+        false -> ok
+    end,
+    %% Bucket value replaced with compressed ETF out of band:
+    %% get refuses it as corrupt.
+    {FakePid, Port} = start_fake_s3(),
+    Cfg = #{endpoint => "http://127.0.0.1:" ++ integer_to_list(Port),
+            bucket => "nestd", access => "ak", secret => "sk",
+            region => "us-east-1"},
+    Key = "cells/agent/sec/own",
+    {ok, _Etag} = nestd_bucket_store:claim(Cfg, Key,
+                                           #{epoch => 1}, none),
+    {ok, S} = gen_tcp:connect("127.0.0.1", Port,
+                              [binary, {active, false}]),
+    ok = gen_tcp:send(
+           S, iolist_to_binary(
+                ["PUT /nestd/", Key, " HTTP/1.1\r\nHost: x\r\n",
+                 "Content-Length: ",
+                 integer_to_binary(byte_size(Bomb)),
+                 "\r\n\r\n", Bomb])),
+    {ok, _Resp} = gen_tcp:recv(S, 0, 5000),
+    gen_tcp:close(S),
+    ?assertEqual({error, {corrupt_value, Key}},
+                 nestd_bucket_store:get(Cfg, Key)),
+    FakePid ! stop.
 
 %% --- Bucket store CAS over fake S3 ---
 bucket_store_cas() ->

@@ -307,16 +307,16 @@ daemon_try(Args) ->
             case gen_tcp:connect("127.0.0.1", Port,
                                  [binary, {active, false}, {packet, raw}],
                                  250) of
-                {ok, Sock} -> daemon_call(Sock, Args);
+                {ok, Sock} -> daemon_call(Sock, Args, Port);
                 {error, econnrefused} -> fallback;
                 {error, Reason} -> {error, {daemon_connect, Reason}}
             end
     end.
 
-daemon_call(Sock, Args) ->
+daemon_call(Sock, Args, Port) ->
     Body = nestd_json:encode(
              #{args => [list_to_binary(A) || A <- Args]}),
-    Headers = operator_headers(Body),
+    Headers = operator_headers(Body, Port),
     Req = iolist_to_binary(
         ["POST /operator/cli HTTP/1.1\r\nHost: 127.0.0.1\r\n",
          "Content-Type: application/json\r\nContent-Length: ",
@@ -351,7 +351,41 @@ daemon_response(Resp) ->
         _ -> {error, daemon_bad_response}
     end.
 
-operator_headers(Body) ->
+%% The HMAC payload includes the daemon's node id as
+%% audience (cross-node replay guard), fetched from the
+%% unauthenticated health endpoint before signing. Fallback
+%% is the locally configured node id (default "node1").
+daemon_node(Port) ->
+    case gen_tcp:connect("127.0.0.1", Port,
+                         [binary, {active, false}, {packet, raw}],
+                         1000) of
+        {ok, Sock} ->
+            _ = gen_tcp:send(
+                  Sock, "GET /.well-known/nestd/health HTTP/1.1\r\n"
+                        "Host: 127.0.0.1\r\n"
+                        "Connection: close\r\n\r\n"),
+            Resp = recv_health(Sock, <<>>),
+            gen_tcp:close(Sock),
+            case binary:split(Resp, <<"\r\n\r\n">>) of
+                [_Head, RespBody] ->
+                    case (catch nestd_json:decode(RespBody)) of
+                        #{<<"node">> := Node} when is_binary(Node),
+                                                   Node =/= <<>> ->
+                            Node;
+                        _ -> nestd_auth:audience()
+                    end;
+                _ -> nestd_auth:audience()
+            end;
+        {error, _} -> nestd_auth:audience()
+    end.
+
+recv_health(Sock, Acc) ->
+    case gen_tcp:recv(Sock, 0, 2000) of
+        {ok, Data} -> recv_health(Sock, <<Acc/binary, Data/binary>>);
+        _ -> Acc
+    end.
+
+operator_headers(Body, Port) ->
     SecretOpt = case os:getenv("NESTD_OPERATOR_SECRET") of
         false ->
             Dir = os:getenv("NESTD_STORE_DIR", "data"),
@@ -370,7 +404,8 @@ operator_headers(Body) ->
                        "-", os:getpid(), "-",
                        integer_to_list(erlang:unique_integer([positive]))]),
             Sig = nestd_auth:sign(list_to_binary(Secret), <<"POST">>,
-                                  <<"/operator/cli">>, Body, Ts, Nonce),
+                                  <<"/operator/cli">>, Body, Ts, Nonce,
+                                  daemon_node(Port)),
             ["x-nestd-ts: ", integer_to_binary(Ts), "\r\n",
              "x-nestd-nonce: ", Nonce, "\r\n",
              "x-nestd-signature: ", Sig, "\r\n"]

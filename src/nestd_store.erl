@@ -267,13 +267,16 @@ write(Key, Ver, Value) ->
 write_sync(Path, Bin) ->
     case file:open(Path, [write, raw, binary]) of
         {ok, Fd} ->
+            %% 0600 before any bytes land: stored values can
+            %% be secrets, never briefly world-readable.
+            _ = file:change_mode(Path, 8#600),
             Result = case file:write(Fd, Bin) of
                          ok -> file:sync(Fd);
                          {error, _} = E -> E
                      end,
             _ = file:close(Fd),
             case Result of
-                ok -> _ = file:change_mode(Path, 8#600), ok;
+                ok -> ok;
                 {error, R} -> {error, R}
             end;
         {error, R} -> {error, R}

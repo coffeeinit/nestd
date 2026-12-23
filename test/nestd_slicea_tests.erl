@@ -302,7 +302,8 @@ rbac_http() ->
     ok.
 hmac_hdr(Secret, Method, Path, Body, Nonce) ->
     Ts = erlang:system_time(second),
-    Sig = nestd_auth:sign(Secret, Method, Path, Body, Ts, Nonce),
+    Sig = nestd_auth:sign(Secret, Method, Path, Body, Ts, Nonce,
+                          nestd_auth:audience()),
     [{"x-nestd-ts", integer_to_list(Ts)},
      {"x-nestd-nonce", binary_to_list(Nonce)},
      {"x-nestd-signature", binary_to_list(Sig)}].

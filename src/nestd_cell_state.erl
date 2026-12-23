@@ -10,6 +10,12 @@
 -module(nestd_cell_state).
 -export([backend/0, save/3, save/4, load/2, load/3, delete/2, delete/3]).
 
+%% Stored terms: [safe] decode only, compressed ETF rejected
+%% (expands far beyond stored size), 64MiB cap matching the
+%% default max_body_bytes. Corrupt data is an explicit error,
+%% never a silent empty state.
+-define(MAX_STORED_BYTES, 67108864).
+
 backend() ->
     case nestd_sqlite:available() of
         true -> sqlite;
@@ -41,9 +47,12 @@ delete(Path, Key, Opts) ->
                 E -> E
             end;
         term ->
-            M = read_term(Path),
-            ok = write_term(Path, maps:remove(Key, M)),
-            {ok, term}
+            case read_term(Path) of
+                {ok, M} ->
+                    ok = write_term(Path, maps:remove(Key, M)),
+                    {ok, term};
+                {error, _} = E -> E
+            end
     end.
 
 pick(Opts) ->
@@ -79,17 +88,43 @@ load_sqlite(Path, Key) ->
                     "SELECT v FROM cell_state WHERE k='" ++ esc(Key) ++ "'") of
                 {ok, <<>>} -> not_found;
                 {ok, Out} ->
-                    B64 = string:trim(binary_to_list(Out)),
-                    {ok, binary_to_term(base64:decode(B64)), sqlite};
+                    case decode_b64(string:trim(Out)) of
+                        {ok, State} -> {ok, State, sqlite};
+                        error -> {error, {corrupt_value, Key}}
+                    end;
                 E -> E
             end
     end.
 
 term_path(Path) -> Path ++ ".term".
+%% {ok, Map} | {error, {corrupt_value, File}} |
+%% {error, {read_failed, Reason}}. Missing file = empty map;
+%% a present-but-corrupt file must never read as empty (the
+%% next save would silently wipe every key).
 read_term(Path) ->
-    case file:read_file(term_path(Path)) of
-        {ok, Bin} -> binary_to_term(Bin);
-        _ -> #{}
+    File = term_path(Path),
+    case file:read_file(File) of
+        {ok, Bin} ->
+            case decode_stored(Bin) of
+                {ok, M} when is_map(M) -> {ok, M};
+                _ -> {error, {corrupt_value, File}}
+            end;
+        {error, enoent} -> {ok, #{}};
+        {error, Reason} -> {error, {read_failed, Reason}}
+    end.
+
+decode_b64(B64) when byte_size(B64) > ((?MAX_STORED_BYTES + 2) div 3) * 4 + 4 ->
+    error;
+decode_b64(B64) ->
+    try decode_stored(base64:decode(B64))
+    catch _:_ -> error
+    end.
+
+decode_stored(Bin) when byte_size(Bin) > ?MAX_STORED_BYTES -> error;
+decode_stored(<<131, 80, _/binary>>) -> error;
+decode_stored(Bin) ->
+    try {ok, binary_to_term(Bin, [safe])}
+    catch _:_ -> error
     end.
 write_term(Path, M) ->
     ok = filelib:ensure_dir(term_path(Path)),
@@ -99,13 +134,21 @@ write_term(Path, M) ->
     file:rename(Tmp, term_path(Path)).
 
 save_term(Path, Key, State) ->
-    ok = write_term(Path, (read_term(Path))#{Key => State}),
-    {ok, term}.
+    case read_term(Path) of
+        {ok, M} ->
+            ok = write_term(Path, M#{Key => State}),
+            {ok, term};
+        {error, _} = E -> E
+    end.
 
 load_term(Path, Key) ->
-    case maps:get(Key, read_term(Path), none) of
-        none -> not_found;
-        State -> {ok, State, term}
+    case read_term(Path) of
+        {ok, M} ->
+            case maps:get(Key, M, none) of
+                none -> not_found;
+                State -> {ok, State, term}
+            end;
+        {error, _} = E -> E
     end.
 
 esc(S) -> lists:flatten(string:replace(S, "'", "''", all)).

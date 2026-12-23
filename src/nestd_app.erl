@@ -145,9 +145,14 @@ int_range("idle_ms") -> {0, 604800000};
 int_range("lease_ttl_ms") -> {1, 86400000};
 int_range("max_body_bytes") -> {1, 1073741824};
 int_range("cell_history_cap") -> {0, 10000000};
+int_range("cell_history_max_bytes") -> {1, 1073741824};
+int_range("max_resident_cells") -> {1, 10000000};
+int_range("guest_max_output_bytes") -> {1, 1073741824};
+int_range("sqlite_max_output_bytes") -> {1, 1073741824};
 int_range("max_connections") -> {1, 1000000};
 int_range("http_rate_per_sec") -> {1, 10000000};
 int_range("http_max_inflight") -> {1, 1000000};
+int_range("max_inflight_body_bytes") -> {1, 68719476736};
 int_range("sqlite_pool_size") -> {1, 1024};
 int_range("control_rotation_grace_ms") -> {0, 86400000};
 int_range(_) -> {-1000000000, 1000000000}.
@@ -167,9 +172,14 @@ apply_cfg(Cfg) ->
             {"max_body_bytes", max_body_bytes},
             {"peer_port", peer_port},
             {"cell_history_cap", cell_history_cap},
+            {"cell_history_max_bytes", cell_history_max_bytes},
+            {"max_resident_cells", max_resident_cells},
+            {"guest_max_output_bytes", guest_max_output_bytes},
+            {"sqlite_max_output_bytes", sqlite_max_output_bytes},
             {"max_connections", max_connections},
             {"http_rate_per_sec", http_rate_per_sec},
             {"http_max_inflight", http_max_inflight},
+            {"max_inflight_body_bytes", max_inflight_body_bytes},
             {"sqlite_pool_size", sqlite_pool_size},
             {"control_rotation_grace_ms", control_rotation_grace_ms}],
     Strs = [{"store_dir", store_dir}, {"assets_dir", assets_dir},

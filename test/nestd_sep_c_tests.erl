@@ -232,7 +232,8 @@ hmac_headers(Secret, Method, Path, Body, Nonce) ->
     hmac_headers(Secret, Method, Path, Body, Nonce,
                  erlang:system_time(second)).
 hmac_headers(Secret, Method, Path, Body, Nonce, Ts) ->
-    Sig = nestd_auth:sign(Secret, Method, Path, Body, Ts, Nonce),
+    Sig = nestd_auth:sign(Secret, Method, Path, Body, Ts, Nonce,
+                          nestd_auth:audience()),
     iolist_to_binary(
       ["x-nestd-ts: ", integer_to_binary(Ts), "\r\n",
        "x-nestd-nonce: ", Nonce, "\r\n",

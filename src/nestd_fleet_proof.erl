@@ -23,6 +23,10 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -define(WINDOW_SEC, 30).
+%% Stored/network terms: compressed ETF rejected before any
+%% decode (expands far beyond its wire/stored size).
+-define(MAX_STORED_BYTES, 67108864).
+-define(MAX_LINE_BYTES, 16777216).
 
 %% Opts: #{id => "node1", store => {store,Prefix}|{dir,Path},
 %%         secret => binary(), follower => {pid,Pid}|{tcp,Host,Port},
@@ -137,11 +141,28 @@ replicate({tcp, Host, Port}, Msg, Timeout) ->
     end.
 
 decode_ack(Line) ->
-    try binary_to_term(base64:decode(string:trim(Line)), [safe]) of
-        {ack, Seqs} -> {ok, Seqs};
-        {error, Reason} -> {error, Reason};
+    case decode_line(Line) of
+        {ok, {ack, Seqs}} -> {ok, Seqs};
+        {ok, {error, Reason}} -> {error, Reason};
         _ -> {error, bad_ack}
-    catch _:_ -> {error, bad_ack}
+    end.
+
+%% Base64 line -> term, refusing oversized lines and
+%% compressed ETF before binary_to_term. The replicate path
+%% authenticates only after decode, so this is the bound that
+%% keeps a pre-auth frame from expanding in memory.
+decode_line(Line) when byte_size(Line) > ?MAX_LINE_BYTES ->
+    {error, line_too_large};
+decode_line(Line) ->
+    try base64:decode(string:trim(Line)) of
+        <<131, 80, _/binary>> -> {error, compressed_term};
+        Bin when byte_size(Bin) > ?MAX_LINE_BYTES ->
+            {error, line_too_large};
+        Bin ->
+            try {ok, binary_to_term(Bin, [safe])}
+            catch _:_ -> {error, bad_term}
+            end
+    catch _:_ -> {error, bad_term}
     end.
 
 accept_loop(Listen, Owner) ->
@@ -170,8 +191,9 @@ conn_loop(Sock, Owner) ->
     end.
 
 decode_msg(Line) ->
-    try {ok, binary_to_term(base64:decode(string:trim(Line)), [safe])}
-    catch _:_ -> {error, bad_message}
+    case decode_line(Line) of
+        {ok, Msg} -> {ok, Msg};
+        {error, _} -> {error, bad_message}
     end.
 
 %% --- signing / follower apply -----------------------------------
@@ -224,4 +246,12 @@ read_recs({dir, Path}) ->
     Files = filelib:wildcard(filename:join([Path, "log", "*"])),
     [Rec || F <- Files, filelib:is_regular(F),
             {ok, Bin} <- [file:read_file(F)],
-            {_V, Rec} <- [(catch binary_to_term(Bin))], is_map(Rec)].
+            {_V, Rec} <- [decode_stored(Bin)], is_map(Rec)].
+
+decode_stored(Bin) when byte_size(Bin) > ?MAX_STORED_BYTES ->
+    error;
+decode_stored(<<131, 80, _/binary>>) -> error;
+decode_stored(Bin) ->
+    try binary_to_term(Bin, [safe])
+    catch _:_ -> error
+    end.

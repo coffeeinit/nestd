@@ -21,11 +21,13 @@
 %% missing/invalid credential -> unauthorized (401).
 -module(nestd_auth).
 -behaviour(gen_server).
--export([start_link/0, sign/6, verify/6, secret/0, secret_file/0,
+-export([start_link/0, sign/6, sign/7, verify/6, verify/7,
+         audience/0, secret/0, secret_file/0,
          auth_required/0, data_auth_required/0, authorized/4,
          ensure_nonce_table/0, data_token/0, data_credential/0,
          validate_boot/0, token_equals/2,
          operator_token/0, admin_token/0, role/4, role_of_token/1,
+         bearer_role/1,
          required_role/2, role_at_least/2, cli_required_role/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
@@ -117,10 +119,24 @@ cli_required_role(_) -> operator.
 %% role(Headers, Method, Path, Body) -> {ok, Role} | {error, _}
 %% Bearer if present, else HMAC against each role credential
 %% (only a matching signature consumes the nonce).
-role(Headers, Method, Path, Body) ->
+%% bearer_role(Headers) -> {ok, Role} | invalid | none.
+%% Shared by role/4 and the HTTP header-stage pre-auth so the
+%% two can never disagree on what a Bearer credential means.
+bearer_role(Headers) ->
     case maps:get(<<"authorization">>, Headers, none) of
-        <<"Bearer ", Token/binary>> -> role_of_token(Token);
-        _ ->
+        <<"Bearer ", Token/binary>> ->
+            case role_of_token(Token) of
+                {ok, Role} -> {ok, Role};
+                {error, _} -> invalid
+            end;
+        _ -> none
+    end.
+
+role(Headers, Method, Path, Body) ->
+    case bearer_role(Headers) of
+        {ok, Role} -> {ok, Role};
+        invalid -> {error, bad_token};
+        none ->
             %% Operator secret deliberately absent: it signs
             %% operator routes only (nestd_http checks it there),
             %% never data routes, when a data token is set.
@@ -138,7 +154,7 @@ try_hmac([], _Method, _Path, _Body, _Headers) ->
     {error, missing_signature};
 try_hmac([{Role, Cred} | Rest], Method, Path, Body, Headers) ->
     case verify(Cred, Method, Path, Body, Headers,
-                erlang:system_time(second)) of
+                erlang:system_time(second), audience()) of
         ok -> {ok, Role};
         {error, bad_signature} ->
             try_hmac(Rest, Method, Path, Body, Headers);
@@ -207,23 +223,89 @@ secret() ->
     end.
 file_secret() ->
     Path = secret_file(),
+    case read_secret_file(Path) of
+        {ok, Secret} -> Secret;
+        missing -> create_secret_file(Path, 100)
+    end.
+
+read_secret_file(Path) ->
     case file:read_file(Path) of
-        {ok, Bin} -> string:trim(Bin);
-        _ ->
+        {ok, Bin} ->
+            case string:trim(Bin) of
+                <<>> -> missing;
+                Secret -> {ok, Secret}
+            end;
+        _ -> missing
+    end.
+
+%% Create empty + chmod 0600 BEFORE any secret bytes land, so
+%% the secret is never briefly world-readable. A racing
+%% creator may hold the empty file for a moment: wait bounded
+%% for its content instead of crashing or using an empty
+%% secret.
+create_secret_file(Path, 0) ->
+    case read_secret_file(Path) of
+        {ok, Secret} -> Secret;
+        missing -> error({operator_secret_unavailable, Path})
+    end;
+create_secret_file(Path, Retries) ->
+    ok = filelib:ensure_dir(Path),
+    case file:open(Path, [write, exclusive, raw, binary]) of
+        {ok, Fd} ->
             Secret = hex(crypto:strong_rand_bytes(32)),
-            ok = filelib:ensure_dir(Path),
-            case file:write_file(Path, Secret, [exclusive]) of
-                ok -> file:change_mode(Path, 8#600), Secret;
-                {error, eexist} ->
-                    {ok, Bin} = file:read_file(Path), string:trim(Bin)
-            end
+            Result = case file:change_mode(Path, 8#600) of
+                         ok ->
+                             case file:write(Fd, Secret) of
+                                 ok -> file:sync(Fd);
+                                 {error, _} = E -> E
+                             end;
+                         {error, _} = E -> E
+                     end,
+            _ = file:close(Fd),
+            case Result of
+                ok -> Secret;
+                {error, Reason} ->
+                    _ = file:delete(Path),
+                    error({operator_secret_create_failed, Reason})
+            end;
+        {error, eexist} ->
+            case read_secret_file(Path) of
+                {ok, Secret} -> Secret;
+                missing ->
+                    timer:sleep(10),
+                    create_secret_file(Path, Retries - 1)
+            end;
+        {error, Reason} ->
+            error({operator_secret_create_failed, Reason})
     end.
 
 sign(Secret, Method, Path, Body, Timestamp, Nonce) ->
     Payload = payload(Method, Path, Body, Timestamp, Nonce),
     hex(crypto:mac(hmac, sha256, Secret, Payload)).
 
+%% Audience variant (HTTP): the target node id is inside the
+%% signed payload, so a request captured on one node cannot
+%% be replayed against another node sharing the secret (nonce
+%% tables are per-node). Operators MUST give every node a
+%% unique node_id -- the default "node1" everywhere makes the
+%% audience identical and the protection moot. sign/6 +
+%% verify/6 stay for internal peer/fleet signing.
+audience() ->
+    case nestd_fleet:node_id() of
+        B when is_binary(B) -> B;
+        L when is_list(L) -> list_to_binary(L);
+        A when is_atom(A) -> atom_to_binary(A, utf8)
+    end.
+
+sign(Secret, Method, Path, Body, Timestamp, Nonce, Audience) ->
+    Payload = payload(Method, Path, Body, Timestamp, Nonce,
+                      to_bin(Audience)),
+    hex(crypto:mac(hmac, sha256, Secret, Payload)).
+
 verify(Secret, Method, Path, Body, Headers, NowSec) ->
+    verify(Secret, Method, Path, Body, Headers, NowSec, none).
+
+verify(Secret, Method, Path, Body, Headers, NowSec, Audience) ->
     Ts = maps:get(<<"x-nestd-ts">>, Headers, none),
     Nonce = maps:get(<<"x-nestd-nonce">>, Headers, none),
     Sig = maps:get(<<"x-nestd-signature">>, Headers, none),
@@ -234,7 +316,12 @@ verify(Secret, Method, Path, Body, Headers, NowSec) ->
         _ ->
             TsInt = case (catch binary_to_integer(Ts)) of
                         I when is_integer(I) -> I; _ -> -1 end,
-            Expected = sign(Secret, Method, Path, Body, TsInt, Nonce),
+            Expected = case Audience of
+                           none -> sign(Secret, Method, Path, Body,
+                                        TsInt, Nonce);
+                           _ -> sign(Secret, Method, Path, Body,
+                                     TsInt, Nonce, Audience)
+                       end,
             %% Lazy: nonce is consumed ONLY by a valid signature
             %% (eager arg evaluation would burn it on every
             %% wrong-credential attempt in role/4's HMAC scan).
@@ -266,6 +353,12 @@ check_nonce(Nonce, NowSec) ->
 payload(Method, Path, Body, Timestamp, Nonce) ->
     iolist_to_binary([Method, "\n", Path, "\n",
                       integer_to_binary(Timestamp), "\n", Nonce, "\n",
+                      hex(crypto:hash(sha256, Body))]).
+
+payload(Method, Path, Body, Timestamp, Nonce, Audience) ->
+    iolist_to_binary([Method, "\n", Path, "\n",
+                      integer_to_binary(Timestamp), "\n", Nonce, "\n",
+                      Audience, "\n",
                       hex(crypto:hash(sha256, Body))]).
 
 hex(Bin) -> << <<(hex_c(H)), (hex_c(L))>> || <<H:4, L:4>> <= Bin >>.

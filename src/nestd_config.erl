@@ -105,8 +105,12 @@ known_keys() ->
      "cell_state_backend", "peer_port", "peer_secret",
      "container_backend", "docker_socket", "podman_socket",
      "container_image", "features",
-     "cell_history_cap", "max_connections", "http_rate_per_sec",
-     "http_max_inflight", "sqlite_pool_size", "queue_sync",
+     "cell_history_cap", "cell_history_max_bytes",
+     "max_resident_cells",
+     "guest_max_output_bytes", "sqlite_max_output_bytes",
+     "max_connections", "http_rate_per_sec",
+     "http_max_inflight", "max_inflight_body_bytes",
+     "sqlite_pool_size", "queue_sync",
      "data_auth", "kv_origin", "control_enabled",
      "control_secret", "control_rotation_grace_ms"] ++
     ["features." ++ atom_to_list(F) || F <- nestd_features:known()].

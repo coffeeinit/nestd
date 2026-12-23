@@ -148,7 +148,7 @@ every row are in [How to use](#how-to-use-every-subsystem).
 | Secrets | Secret store with rotation/grace window, AES-256-GCM at rest when `NESTD_SECRET_KEY` set, env expansion + redaction | Erlang `nestd_secrets`, env |
 | Config | `nestd.yml` (strict keys) + `NESTD_*` env override + feature flags (`features:`, `NESTD_FEATURE_<NAME>=off`) | file/env |
 | CLI | Thin daemon client (`POST /operator/cli`, no VM boot per command), escript standalone fallback, fast python client | `scripts/nestd.sh`, `bin/nestd` |
-| Extras (flagged) | pg, dist/peer routing, supervision, hot upgrade, cache, telemetry/metrics, backpressure, breaker, ratelimit, tracing/OTLP, LTX/snapshot/parquet packages | Erlang, `EXTRAS.md` |
+| Extras (flagged) | pg, dist/peer routing, hot upgrade, cache, telemetry/metrics, backpressure, breaker, ratelimit, tracing/OTLP, LTX/snapshot/parquet packages (resident-cell cap `max_resident_cells` is enforced with LRU shed and a crashed cell reactivates on next message from persisted state, but `nestd_cell_sup` supervisor restart wiring is patch 2 — cells are not supervisor-restarted today) | Erlang, `EXTRAS.md` |
 
 ## Quickstart
 
@@ -203,6 +203,19 @@ both, distinct. If no operator secret env is set, one is
 generated at `<store_dir>/operator.secret` (0600) on first boot.
 Explicit opt-outs, local dev only: `NESTD_OPERATOR_AUTH=off`,
 `NESTD_DATA_AUTH=off`.
+
+HMAC signing (`x-nestd-ts/nonce/signature`) covers
+`Method\nPath+Query\nTimestamp\nNonce\nNodeId\nSHA256(Body)`
+(hex): clients must sign the full path including the query
+string and the target node's id as audience (read it from the
+unauthenticated `/.well-known/nestd/health`), so a captured
+request cannot be replayed against another node. That only
+helps with a **unique `node_id` per node** — the default
+`node1` everywhere makes every audience identical, so set
+`node_id` explicitly in multi-node deployments. Requests with
+no usable credential are rejected from the headers before the
+body is read, and total in-flight body bytes are bounded by
+`max_inflight_body_bytes` (default 256MiB, excess → 503).
 
 In the examples below: `DATA="Authorization: Bearer $NESTD_DATA_TOKEN"`,
 `OPER="Authorization: Bearer $NESTD_OPERATOR_TOKEN"`,

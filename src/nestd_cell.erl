@@ -23,8 +23,9 @@
 %% the cell never comes up half-initialised.
 -module(nestd_cell).
 -behaviour(gen_statem).
--export([start_link/2, start_link/3, start/3, message/2, get_state/1, set_alarm/2,
-         shed/1, register_constructor/2, register_constructor/3,
+-export([start_link/2, start_link/3, start_link/4, start/3,
+         message/2, get_state/1, set_alarm/2,
+         shed/1, shed_async/1, register_constructor/2, register_constructor/3,
          unregister_constructor/1, unregister_constructor/2,
          constructor/1, constructor/2,
          activation_count/1, activation_count/3]).
@@ -36,13 +37,19 @@ start_link(Class, Id) -> start_link("default", Class, Id).
 %% the router via link exit signal.
 start(App, Class, Id) ->
     case gen_statem:start(?MODULE,
-                          {norm(App), norm(Class), norm(Id)}, []) of
+                          {norm(App), norm(Class), norm(Id), #{}}, []) of
         {error, {shutdown, Reason}} -> {error, Reason};
         Other -> Other
     end.
-start_link(App, Class, Id) ->
+start_link(App, Class, Id) -> start_link(App, Class, Id, #{}).
+%% Opts: #{router_register => boolean()} -- when true, notify
+%% nestd_router {cell_up, Key, Pid} after each successful
+%% (re)activation, so a supervisor-restarted pid becomes the
+%% routed pid. Standalone cells do not register.
+start_link(App, Class, Id, Opts) ->
     case gen_statem:start_link(?MODULE,
-                               {norm(App), norm(Class), norm(Id)}, []) of
+                               {norm(App), norm(Class), norm(Id),
+                                Opts}, []) of
         {error, {shutdown, Reason}} -> {error, Reason};
         Other -> Other
     end.
@@ -60,6 +67,9 @@ shed(Pid) ->
         ok -> ok;
         _ -> gen_statem:cast(Pid, shed)
     end.
+%% Router shed: cast only, the router waits for the cell DOWN
+%% (terminate-time persist finished) without blocking.
+shed_async(Pid) -> gen_statem:cast(Pid, shed).
 
 %% ---- constructor registry (persistent_term: survives shed, no
 %% extra supervised process needed) ------------------------------------
@@ -161,7 +171,8 @@ callback_mode() -> handle_event_function.
 key("default", C, I) -> "cells/" ++ C ++ "/" ++ I ++ "/state";
 key(App, C, I) -> "apps/" ++ App ++ "/cells/" ++ C ++ "/" ++ I ++ "/state".
 
-init({App, Class, Id}) ->
+init({App, Class, Id}) -> init({App, Class, Id, #{}});
+init({App, Class, Id, Opts}) ->
     %% Ownership wired into activation: claim (epoch) before the
     %% cell exists; owned elsewhere = activation refused typed.
     Claim = case App of
@@ -172,13 +183,13 @@ init({App, Class, Id}) ->
             end,
     case Claim of
         {ok, Epoch} ->
-            try init_claimed(App, Class, Id, Epoch)
+            try init_claimed(App, Class, Id, Epoch, Opts)
             catch throw:{corrupt_state, Reason} ->
                       {stop, {shutdown, {corrupt_state, Reason}}}
             end;
         {error, Reason} -> {stop, {shutdown, {ownership_refused, Reason}}}
     end.
-init_claimed(App, Class, Id, Epoch) ->
+init_claimed(App, Class, Id, Epoch, Opts) ->
     Loaded = case (catch load_state(App, Class, Id)) of
                  {'EXIT', LoadReason} ->
                      %% Corrupt persisted state is a typed
@@ -207,7 +218,19 @@ init_claimed(App, Class, Id, Epoch) ->
             %% constructor state change) is durable even if the
             %% cell is shed before its first message.
             case persist(D) of
-                ok -> {ok, resident, D, [{state_timeout, Idle, idle}]};
+                ok ->
+                    case maps:get(router_register, Opts, false) of
+                        true ->
+                            case whereis(nestd_router) of
+                                undefined -> ok;
+                                Router ->
+                                    Router ! {cell_up,
+                                              {App, Class, Id},
+                                              self()}
+                            end;
+                        false -> ok
+                    end,
+                    {ok, resident, D, [{state_timeout, Idle, idle}]};
                 {error, Reason} -> {stop, {shutdown, {persist_refused, Reason}}}
             end;
         {error, Reason} ->

@@ -28,11 +28,30 @@
   10s, so a large configured TTL expired before first renew).
   Resident-cell cap `max_resident_cells` (default 10000)
   sheds LRU cells before activating a new one.
-- Deferred to patch 2: incremental cell persist, async cell
-  activation, `nestd_cell_sup` supervisor wiring (resident
-  cap is enforced and a crashed cell reactivates on next
-  message from persisted state, but cells are not
-  supervisor-restarted today).
+- Async cell activation (patch 2a): first-touch claim, load,
+  constructor and persist run in a per-key starter process,
+  never in the router. Concurrent first-touch callers for one
+  cell coalesce onto a single activation; other cells activate
+  and send unblocked; the caller talks to the cell pid
+  directly. Activation failure replies a typed error to all
+  queued callers and a later retry can succeed. Shed during
+  pending activation sheds after activation; delete during
+  pending activation cancels queued senders with
+  `{error, {cell_deleted, _}}` and the cell never resurrects.
+- Supervisor wiring (patch 2a): resident cells run under a
+  per-cell `nestd_cell_sup` supervisor (App/Class/Id aware,
+  `cell_supervision` restart/strategy/intensity config,
+  transient by default). Abnormal crash restarts from
+  persisted state and the restarted pid becomes the routed
+  pid; planned stops (idle, shed, self-fence) do not restart
+  and leave no supervisor process behind. Permanent cells
+  restart on any stop except explicit shed/delete. With the
+  supervision feature off, cells start unsupervised. Resident
+  + pending + restarting cells count toward
+  `max_resident_cells` (LRU shed before activating beyond it;
+  `nestd_pressure:enforce_cap/1` sheds on demand, latch and
+  rebalance remain fleet-level pure decisions).
+- Deferred to patch 2b: incremental cell persist.
 
 ## 1.3.1 (2026-12-22) — separate subsystem suite
 

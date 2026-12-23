@@ -69,6 +69,19 @@ target:
   a time per cell, no locks in user state.
 - **Supervision** restarts one crashed cell without touching
   neighbours; per-cell isolation is built in, not rebuilt.
+  Resident cells run under a per-cell `nestd_cell_sup`
+  supervisor (transient by default, `cell_supervision` config):
+  an abnormal crash restarts from persisted state and the new
+  pid becomes the routed pid; planned stops (idle, shed,
+  self-fence) do not restart and leave no supervisor behind.
+  First-touch activation is asynchronous: concurrent callers
+  for one cell coalesce onto a single activation, other cells
+  are never blocked by a slow constructor, and the caller talks
+  to the cell pid directly. Shed/delete during a pending
+  activation cancel or wait cleanly -- a deleted cell never
+  resurrects, queued senders get `{error, {cell_deleted, _}}`.
+  Resident + pending + restarting cells count toward
+  `max_resident_cells`; activating beyond it sheds LRU cells.
 - **Hibernation** makes idle cells ~792–808 bytes, so 10,000 named
   cells on one node is ordinary.
 - **pg, hot upgrade, backpressure, distribution** come from OTP
@@ -148,7 +161,7 @@ every row are in [How to use](#how-to-use-every-subsystem).
 | Secrets | Secret store with rotation/grace window, AES-256-GCM at rest when `NESTD_SECRET_KEY` set, env expansion + redaction | Erlang `nestd_secrets`, env |
 | Config | `nestd.yml` (strict keys) + `NESTD_*` env override + feature flags (`features:`, `NESTD_FEATURE_<NAME>=off`) | file/env |
 | CLI | Thin daemon client (`POST /operator/cli`, no VM boot per command), escript standalone fallback, fast python client | `scripts/nestd.sh`, `bin/nestd` |
-| Extras (flagged) | pg, dist/peer routing, hot upgrade, cache, telemetry/metrics, backpressure, breaker, ratelimit, tracing/OTLP, LTX/snapshot/parquet packages (resident-cell cap `max_resident_cells` is enforced with LRU shed and a crashed cell reactivates on next message from persisted state, but `nestd_cell_sup` supervisor restart wiring is patch 2 — cells are not supervisor-restarted today) | Erlang, `EXTRAS.md` |
+| Extras (flagged) | pg, dist/peer routing, hot upgrade, cache, telemetry/metrics, backpressure, breaker, ratelimit, tracing/OTLP, LTX/snapshot/parquet packages (resident cells run under per-cell `nestd_cell_sup` supervisors: abnormal crash restarts from persisted state, planned stops do not restart and leave no supervisor; resident cap `max_resident_cells` enforced with LRU shed, pending activations count toward it) | Erlang, `EXTRAS.md` |
 
 ## Quickstart
 

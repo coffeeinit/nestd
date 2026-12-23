@@ -45,6 +45,7 @@ run() ->
              sql_chaos, sql_concurrent_stress,
              queue_concurrent_stress, http_fuzz_corpus,
              http_route_errors_typed, security_regressions,
+             activation_supervision,
              ws_fuzz_corpus,
              kill9_during_writes, disk_full_typed],
     [begin io:format("v12 ~p~n", [T]), ok = ?MODULE:T() end || T <- Tests],
@@ -999,6 +1000,183 @@ security_regressions() ->
         false -> ok
     end,
     ok.
+
+%% Flaws 10+11: async activation coalescing/non-blocking,
+%% supervisor restart, planned-stop no-restart/no-lingering-sup,
+%% delete during pending activation.
+act_wait(Fun, Label) -> act_wait(Fun, Label, 400).
+act_wait(_Fun, Label, 0) -> error({act_wait_timeout, Label});
+act_wait(Fun, Label, N) ->
+    case (catch Fun()) of
+        true -> ok;
+        _ -> timer:sleep(25), act_wait(Fun, Label, N - 1)
+    end.
+
+activation_supervision() ->
+    %% Earlier suites leak a short lease_ttl_ms; a slow
+    %% constructor must not expire its ownership claim here.
+    SavedLease = application:get_env(nestd, lease_ttl_ms),
+    application:set_env(nestd, lease_ttl_ms, 60000),
+    try activation_supervision_body()
+    after
+        case SavedLease of
+            {ok, V} -> application:set_env(nestd, lease_ttl_ms, V);
+            undefined -> application:unset_env(nestd, lease_ttl_ms)
+        end
+    end.
+
+activation_supervision_body() ->
+    Self = self(),
+    %% Slow constructor for A does not block B.
+    ok = nestd_cell:register_constructor(
+           "actslow",
+           fun(_Ctx) ->
+                   Self ! {ctor_started, self()},
+                   receive release -> ok
+                   after 10000 -> {error, ctor_timeout} end
+           end),
+    spawn(fun() -> Self ! {slow_a, (catch nestd_router:send(
+                                           "actslow", "a", <<"1">>))}
+          end),
+    CtorPid = receive {ctor_started, P} -> P
+              after 10000 -> error(ctor_not_started) end,
+    {ok, SB} = nestd_router:send("actfast", "b", <<"1">>),
+    ?assertEqual(1, maps:get(count, SB)),
+    CtorPid ! release,
+    receive {slow_a, {ok, SA}} -> ?assertEqual(1, maps:get(count, SA))
+    after 10000 -> error(slow_a_timeout) end,
+    ok = nestd_cell:unregister_constructor("actslow"),
+    %% N concurrent first-touch same cell: one activation.
+    Ctr = ets:new(act_ctr, [public, set]),
+    ets:insert(Ctr, {n, 0}),
+    ok = nestd_cell:register_constructor(
+           "actconc",
+           fun(_Ctx) -> ets:update_counter(Ctr, n, 1),
+                        timer:sleep(300), ok end),
+    Results = parallel(20, fun(_I) ->
+                                   nestd_router:send("actconc", "c",
+                                                     <<"m">>)
+                           end),
+    Counts = lists:sort([maps:get(count, St)
+                         || {ok, St} <- Results]),
+    case Counts =:= lists:seq(1, 20) of
+        true -> ok;
+        false -> error({actconc_results, Results})
+    end,
+    ?assertEqual(1, ets:lookup_element(Ctr, n, 2)),
+    {ok, SC} = nestd_router:get_state("actconc", "c"),
+    ?assertEqual(1, maps:get(activations, SC)),
+    ok = nestd_cell:unregister_constructor("actconc"),
+    ets:delete(Ctr),
+    %% Activation failure: all queued callers error, retry works.
+    Flag = ets:new(act_flag, [public, set]),
+    ets:insert(Flag, {fail, true}),
+    ok = nestd_cell:register_constructor(
+           "actfail",
+           fun(_Ctx) ->
+                   case ets:lookup_element(Flag, fail, 2) of
+                       true -> timer:sleep(200), {error, boom};
+                       false -> ok
+                   end
+           end),
+    FailResults = parallel(5, fun(_I) ->
+                                      nestd_router:send("actfail", "f",
+                                                        <<"m">>)
+                              end),
+    ?assert(lists:all(
+              fun(R) -> case R of
+                            {error, {constructor_failed, _, _, boom}} ->
+                                true;
+                            _ -> false
+                        end end, FailResults)),
+    ets:insert(Flag, {fail, false}),
+    {ok, SF} = nestd_router:send("actfail", "f", <<"m">>),
+    ?assertEqual(1, maps:get(count, SF)),
+    ok = nestd_cell:unregister_constructor("actfail"),
+    ets:delete(Flag),
+    %% Abnormal kill: supervisor restarts, state preserved,
+    %% restarted pid is the routed pid, counts continue once.
+    {ok, _} = nestd_router:send("supkill", "k", <<"1">>),
+    {ok, SK2} = nestd_router:send("supkill", "k", <<"2">>),
+    ?assertEqual(2, maps:get(count, SK2)),
+    {ok, #{pid := Pid1, sup := Sup1, state := resident}} =
+        nestd_router:info("supkill", "k"),
+    ?assert(is_pid(Sup1)),
+    exit(Pid1, kill),
+    act_wait(fun() ->
+                     case nestd_router:info("supkill", "k") of
+                         {ok, #{state := resident, pid := P2}} ->
+                             P2 =/= Pid1;
+                         _ -> false
+                     end
+             end, sup_restart),
+    {ok, #{pid := Pid2, sup := Sup1}} =
+        nestd_router:info("supkill", "k"),
+    {ok, SK3} = nestd_router:send("supkill", "k", <<"3">>),
+    ?assertEqual(3, maps:get(count, SK3)),
+    ?assertEqual(2, maps:get(activations, SK3)),
+    %% Explicit shed: no restart, no lingering supervisor,
+    %% reactivation on next message works.
+    {ok, 1} = nestd_router:shed("supkill", "k"),
+    ?assertEqual(not_found, nestd_router:info("supkill", "k")),
+    ?assertNot(is_process_alive(Pid2)),
+    act_wait(fun() -> not is_process_alive(Sup1) end, sup_gone),
+    {ok, SK4} = nestd_router:send("supkill", "k", <<"4">>),
+    ?assertEqual(4, maps:get(count, SK4)),
+    {ok, 1} = nestd_router:shed("supkill", "k"),
+    %% Idle stop: no restart, no lingering supervisor.
+    SavedIdle = application:get_env(nestd, idle_ms),
+    application:set_env(nestd, idle_ms, 300),
+    try
+        {ok, _} = nestd_router:send("supidle", "i", <<"1">>),
+        {ok, #{sup := SupI}} = nestd_router:info("supidle", "i"),
+        act_wait(fun() ->
+                         nestd_router:info("supidle", "i") =:= not_found
+                 end, idle_shed),
+        act_wait(fun() -> not is_process_alive(SupI) end,
+                 idle_sup_gone)
+    after
+        case SavedIdle of
+            {ok, V} -> application:set_env(nestd, idle_ms, V);
+            undefined -> application:unset_env(nestd, idle_ms)
+        end
+    end,
+    {ok, SI2} = nestd_router:send("supidle", "i", <<"2">>),
+    ?assertEqual(2, maps:get(count, SI2)),
+    %% Delete during pending activation: queued sender is
+    %% cancelled, cell never resurrects, fresh send starts at 1.
+    ok = nestd_cell:register_constructor(
+           "actdelete",
+           fun(_Ctx) ->
+                   Self ! {del_ctor_started, self()},
+                   receive release -> ok
+                   after 10000 -> {error, ctor_timeout} end
+           end),
+    spawn(fun() -> Self ! {del_send, (catch nestd_router:send(
+                                              "actdelete", "d",
+                                              <<"1">>))}
+          end),
+    DelCtorPid = receive {del_ctor_started, P2} -> P2
+                 after 10000 -> error(del_ctor_not_started) end,
+    spawn(fun() -> Self ! {del_result,
+                           (catch nestd_router:delete_cell(
+                                    "actdelete", "d"))}
+          end),
+    timer:sleep(300),
+    DelCtorPid ! release,
+    receive {del_send, DelSend} ->
+                ?assertMatch({error, {cell_deleted, _}}, DelSend)
+    after 10000 -> error(del_send_timeout) end,
+    receive {del_result, {ok, _}} -> ok
+    after 10000 -> error(del_result_timeout) end,
+    ok = nestd_cell:unregister_constructor("actdelete"),
+    act_wait(fun() ->
+                     nestd_router:info("actdelete", "d") =:= not_found
+             end, delete_gone),
+    {ok, SD} = nestd_router:send("actdelete", "d", <<"fresh">>),
+    ?assertEqual(1, maps:get(count, SD)),
+    ok.
+
 
 ws_fuzz_corpus() ->
     WsPid = whereis(nestd_ws),

@@ -1,4 +1,7 @@
 %% Pressure, rebalance, drain. Pure decisions + LRU shed via router.
+%% Local resident enforcement is cap-at-activation in the router
+%% (cap_excess/2) plus enforce_cap/1 on demand; latch/rebalance
+%% are fleet-level decisions for multi-node sampling.
 %% Hysteresis latches: soft ceiling 80%, hard cap 95%, release at
 %% 80% of each threshold. Rebalance: only densest node donates,
 %% 2% deadband, stale/mixed-generation samples move nothing.

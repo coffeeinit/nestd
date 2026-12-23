@@ -32,28 +32,40 @@ send(App, Class, Id, Msg) ->
             catch exit:Reason ->
                     case non_delivery(Reason) of
                         true ->
-                            %% Proven never delivered (no such
-                            %% process): safe to go via router,
-                            %% which re-activates the cell.
+                            %% Proven never processed (see
+                            %% non_delivery/1): safe to go via
+                            %% router, which re-activates the cell.
                             gen_server:call(
                               ?MODULE, {send, App, Class, Id, Msg},
                               ?CALL_TIMEOUT);
                         false ->
-                            %% Timeout/crash/shutdown: the cell
-                            %% may have processed and persisted
-                            %% before dying. Resending would
-                            %% duplicate the message, so report
-                            %% the outcome as unknown instead.
+                            %% Timeout/crash: the cell may have
+                            %% processed and persisted before
+                            %% dying. Resending would duplicate
+                            %% the message, so report the outcome
+                            %% as unknown instead.
                             {error, {outcome_unknown, Reason}}
                     end
             end;
         none -> gen_server:call(?MODULE, {send, App, Class, Id, Msg}, ?CALL_TIMEOUT)
     end.
-%% Only noproc proves the call never reached a cell process.
-%% Every other exit (timeout, shutdown, crash) can happen
-%% after delivery.
+%% Exits that prove the message was never processed:
+%% noproc (no such process), and normal/{shutdown,_} stops
+%% (shed, idle timeout, self-fence). A cell is one gen_statem
+%% handling events serially, and its message handler always
+%% replies in the same event that persists -- so a planned
+%% stop queued ahead of the call means the call sat unhandled
+%% in the mailbox, and a stop queued behind it cannot lose
+%% the reply. This is the ws park race: 30 connections to one
+%% cell each queue a shed, an echo fast-path call lands behind
+%% a shed call, exits {normal,{gen_statem,call,_}}, and must
+%% be re-delivered via the router, not reported unknown.
+%% Timeout and crash exits can happen after processing and
+%% persisting, so they stay outcome_unknown, never resent.
 non_delivery({noproc, {gen_statem, call, _}}) -> true;
 non_delivery(noproc) -> true;
+non_delivery({normal, {gen_statem, call, _}}) -> true;
+non_delivery({{shutdown, _}, {gen_statem, call, _}}) -> true;
 non_delivery(_) -> false.
 
 get_state(Class, Id) -> get_state("default", Class, Id).
@@ -158,31 +170,8 @@ gc_dry_run() ->
 init([]) -> reg_table(), {ok, #{}}.
 
 handle_call({send, App, C, I, Msg}, _From, M) ->
-    Key = {App, C, I},
-    case ensure(Key, M) of
-        {ok, Pid, M2} ->
-            try nestd_cell:message(Pid, Msg) of
-                Reply -> {reply, Reply, touch(Key, M2)}
-            catch exit:Reason ->
-                    case non_delivery(Reason) of
-                        true ->
-                            %% Stale registry entry: cell died
-                            %% before delivery. Drop it,
-                            %% re-activate, deliver exactly once.
-                            M3 = drop(Key, M2),
-                            case ensure(Key, M3) of
-                                {ok, Pid2, M4} ->
-                                    deliver(Key, Pid2, Msg, M4);
-                                {error, R2, M4} ->
-                                    {reply, {error, R2}, M4}
-                            end;
-                        false ->
-                            {reply,
-                             {error, {outcome_unknown, Reason}}, M2}
-                    end
-            end;
-        {error, Reason, M2} -> {reply, {error, Reason}, M2}
-    end;
+    send_attempt({App, C, I}, Msg, M, 3);
+
 handle_call({get_state, App, C, I}, _From, M) ->
     Key = {App, C, I},
     case ensure(Key, M) of
@@ -232,6 +221,44 @@ handle_call({shed_idle, N}, _From, M) ->
     {Count, M2} = shed_lru(N, M, none),
     {reply, {ok, Count}, M2}.
 
+%% Bounded re-delivery: each attempt that exits with a
+%% non_delivery reason provably never processed the message
+%% (stale entry, or a shed/idle stop queued ahead of the
+%% call), so dropping the entry, re-activating and delivering
+%% again is exactly-once. Attempts are bounded so a cell that
+%% keeps stopping cannot spin the router; exhausting them is
+%% a typed error, never a silent duplicate or drop.
+send_attempt(Key, Msg, M, Attempts) ->
+    case ensure(Key, M) of
+        {ok, Pid, M2} ->
+            try nestd_cell:message(Pid, Msg) of
+                Reply -> {reply, Reply, touch(Key, M2)}
+            catch exit:Reason ->
+                    case non_delivery(Reason) andalso Attempts > 1 of
+                        true ->
+                            send_attempt(Key, Msg, drop(Key, M2),
+                                         Attempts - 1);
+                        false when Attempts =:= 1 ->
+                            case non_delivery(Reason) of
+                                true ->
+                                    {reply,
+                                     {error,
+                                      {cell_unavailable, Reason}},
+                                     drop(Key, M2)};
+                                false ->
+                                    {reply,
+                                     {error,
+                                      {outcome_unknown, Reason}},
+                                     M2}
+                            end;
+                        false ->
+                            {reply,
+                             {error, {outcome_unknown, Reason}}, M2}
+                    end
+            end;
+        {error, Reason, M2} -> {reply, {error, Reason}, M2}
+    end.
+
 %% Shed the N least-recently-used resident cells (freshest
 %% known access wins: router touches and fast-path ETS stamps
 %% both count), never ExcludeKey. Runs in the router process,
@@ -262,13 +289,6 @@ freshest(Key, RouterTs) ->
     case fast_access(Key) of
         none -> RouterTs;
         FastTs -> max(RouterTs, FastTs)
-    end.
-
-deliver(Key, Pid, Msg, M) ->
-    try nestd_cell:message(Pid, Msg) of
-        Reply -> {reply, Reply, touch(Key, M)}
-    catch exit:Reason ->
-            {reply, {error, {outcome_unknown, Reason}}, M}
     end.
 
 drop(Key, M) ->

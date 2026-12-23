@@ -865,6 +865,30 @@ security_regressions() ->
     {ok, S8} = nestd_router:send("sec8", "cell1", <<"hi">>),
     ?assertEqual(1, maps:get(count, S8)),
     ets:delete(Counter),
+    %% (8b) Planned-stop race (ws park): a shed call queued
+    %% ahead of a fast-path message stops the cell normal
+    %% with the message unhandled. That exit must re-deliver
+    %% via the router exactly once, not outcome_unknown.
+    {ok, S8a} = nestd_router:send("sec8shed", "cell1", <<"one">>),
+    ?assertEqual(1, maps:get(count, S8a)),
+    [{_, ShedPid, _}] = ets:lookup(
+                          nestd_router_reg,
+                          {"default", "sec8shed", "cell1"}),
+    true = erlang:suspend_process(ShedPid),
+    Self8 = self(),
+    spawn(fun() -> Self8 ! {shed8, (catch nestd_cell:shed(ShedPid))}
+          end),
+    timer:sleep(100),
+    spawn(fun() -> Self8 ! {msg8, (catch nestd_router:send(
+                                           "sec8shed", "cell1",
+                                           <<"two">>))}
+          end),
+    timer:sleep(100),
+    true = erlang:resume_process(ShedPid),
+    receive {shed8, ok} -> ok
+    after 10000 -> error(shed8_timeout) end,
+    receive {msg8, {ok, S8b}} -> ?assertEqual(2, maps:get(count, S8b))
+    after 10000 -> error(msg8_timeout) end,
     %% (12) Fast-path send stamps last access for LRU shed.
     [{Key, _Pid, Ts1}] = ets:lookup(nestd_router_reg, Key),
     timer:sleep(20),

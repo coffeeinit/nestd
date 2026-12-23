@@ -30,6 +30,9 @@
          force_expire_cell/2, node_id/0,
          write_state_guarded/4, read_state_guarded/2,
          write_state_guarded_app/5, read_state_guarded_app/3,
+         read_snapshot_app/3, read_watermark_app/3,
+         write_delta_guarded_app/7, read_delta_app/5,
+         delete_deltas_app/5, delete_cell_keys_app/3,
          renew_cell/4, store_get/1, store_put_cas/3, store_delete/1,
          state_key/3,
          backend/0, configure_backend/1, apply_config/1,
@@ -500,8 +503,14 @@ owner_app(App, Class, Id) -> owner(App, Class, Id).
 %% Guarded write: epoch must be current, owner node must be this
 %% node, ownership must be unexpired -- checked before AND after.
 %% State is wrapped {nestd_acked, Epoch, Data} and an acked
-%% watermark {Epoch, Sha256(Data)} is recorded; reads may only
-%% fall back to the watermark epoch (no stale resurrection).
+%% watermark is recorded; reads may only fall back to the
+%% watermark epoch (no stale resurrection). Watermark format:
+%% {nestd_wm, Epoch, SnapshotSha, SnapshotCount, AckedCount,
+%% LastDeltaSha} -- SnapshotCount/AckedCount bound the delta
+%% records (epoch-<E>/delta/<count>) a reader may apply on top
+%% of the snapshot; a delta past AckedCount was never acked
+%% (stale/crashed writer) and is never applied. Legacy
+%% watermarks {Epoch, Sha} parse as no deltas.
 write_state_guarded(Class, Id, Epoch, Data) ->
     write_state_guarded_app("default", Class, Id, Epoch, Data).
 write_state_guarded_app(App, Class, Id, Epoch, Data) ->
@@ -510,9 +519,36 @@ write_state_guarded_app(App, Class, Id, Epoch, Data) ->
             Key = epoch_key(App, Class, Id, Epoch),
             case s_put(Key, {nestd_acked, Epoch, Data}) of
                 {ok, _Ver} ->
-                    Wm = {Epoch, crypto:hash(sha256,
-                                             term_to_binary(Data))},
-                    case s_put(watermark_key(App, Class, Id), Wm) of
+                    Sha = crypto:hash(sha256, term_to_binary(Data)),
+                    %% Cell-state snapshots move the delta
+                    %% watermark; gate ack data (no count) must
+                    %% not wipe the delta bounds of the cell
+                    %% state it shares the epoch key with -- the
+                    %% loader falls back to the mirror snapshot
+                    %% plus acked deltas in that case. With no
+                    %% watermark yet, record a legacy one so
+                    %% takeover fallback still works.
+                    WmResult =
+                        case is_map(Data) andalso
+                             is_integer(maps:get(count, Data,
+                                                 none)) of
+                            true ->
+                                Count = data_count(Data),
+                                s_put(watermark_key(App, Class, Id),
+                                      {nestd_wm, Epoch, Sha, Count,
+                                       Count, Sha});
+                            false ->
+                                case read_watermark_app(App, Class,
+                                                        Id) of
+                                    {ok, _} -> {ok, kept};
+                                    not_found ->
+                                        s_put(watermark_key(
+                                                App, Class, Id),
+                                              {Epoch, Sha});
+                                    {error, _} = WmErr -> WmErr
+                                end
+                        end,
+                    case WmResult of
                         {ok, _} ->
                             case check_owner(App, Class, Id, Epoch) of
                                 ok -> {ok, Key};
@@ -524,6 +560,105 @@ write_state_guarded_app(App, Class, Id, Epoch, Data) ->
             end;
         {error, _} = E -> E
     end.
+
+data_count(Data) when is_map(Data) ->
+    case maps:get(count, Data, 0) of
+        C when is_integer(C), C >= 0 -> C;
+        _ -> 0
+    end;
+data_count(_) -> 0.
+
+delta_key(App, Class, Id, Epoch, Count) ->
+    prefix(App, Class, Id) ++ "/epoch-" ++
+    integer_to_list(Epoch) ++ "/delta/" ++
+    lists:flatten(io_lib:format("~12..0B", [Count])).
+
+%% Guarded delta write: same owner checks before AND after as a
+%% snapshot write. The delta record lands in the writer's epoch
+%% partition; only the watermark ack (written after the record)
+%% makes it visible to readers, so a writer fenced mid-write
+%% leaves an unacked orphan no reader applies.
+write_delta_guarded_app(App, Class, Id, Epoch, Count, Record,
+                        Wm) ->
+    case check_owner(App, Class, Id, Epoch) of
+        ok ->
+            Key = delta_key(App, Class, Id, Epoch, Count),
+            case s_put(Key, Record) of
+                {ok, _Ver} ->
+                    case s_put(watermark_key(App, Class, Id), Wm) of
+                        {ok, _} ->
+                            check_owner(App, Class, Id, Epoch);
+                        {error, _} = E -> E
+                    end;
+                {error, _} = E -> E
+            end;
+        {error, _} = E -> E
+    end.
+
+read_delta_app(App, Class, Id, Epoch, Count) ->
+    case s_get(delta_key(App, Class, Id, Epoch, Count)) of
+        {ok, _Ver, Record} -> {ok, Record};
+        Other -> Other
+    end.
+
+%% Best-effort delta cleanup after compaction/delete. Leftover
+%% records at or below the snapshot count are ignored by
+%% readers, so a failed delete is not a correctness error.
+delete_deltas_app(_App, _Class, _Id, _Epoch, {From, To})
+  when From > To ->
+    ok;
+delete_deltas_app(App, Class, Id, Epoch, {From, To}) ->
+    _ = store_delete(delta_key(App, Class, Id, Epoch, From)),
+    delete_deltas_app(App, Class, Id, Epoch, {From + 1, To}).
+
+%% Delete every key a cell owns that is reachable without a
+%% backend list operation (bucket mode has none): delta range
+%% from the watermark, snapshot keys for watermark+current
+%% epochs, watermark, mirror and ownership. The router's local
+%% prefix sweep covers any older local orphans on top of this.
+delete_cell_keys_app(App, Class, Id) ->
+    Wm = read_watermark_app(App, Class, Id),
+    Epochs = lists:usort(
+               [E || {ok, #{epoch := E}} <- [Wm]] ++
+               [E || {ok, #{epoch := E}} <-
+                         [owner_app(App, Class, Id)]]),
+    case Wm of
+        {ok, #{epoch := WE, snap_count := Snap,
+               acked_count := Acked}} ->
+            %% Acked range plus the one possible unacked
+            %% orphan a fenced writer may have left at Acked+1.
+            delete_deltas_app(App, Class, Id, WE,
+                              {Snap + 1, Acked + 1});
+        _ -> ok
+    end,
+    Keys = [epoch_key(App, Class, Id, E) || E <- Epochs] ++
+           [watermark_key(App, Class, Id),
+            prefix(App, Class, Id) ++ "/state",
+            prefix(App, Class, Id) ++ "/own"],
+    [_ = store_delete(K) || K <- Keys],
+    {ok, length(Keys)}.
+
+%% Watermark as a map: #{epoch, snap_sha, snap_count,
+%% acked_count, last_sha} | not_found | {error, _}.
+read_watermark_app(App, Class, Id) ->
+    case s_get(watermark_key(App, Class, Id)) of
+        {ok, _Ver, Wm} -> parse_watermark(Wm);
+        Other -> Other
+    end.
+
+parse_watermark({nestd_wm, Epoch, Sha, Snap, Acked, Last})
+  when is_integer(Epoch), Epoch > 0, is_binary(Sha),
+       is_integer(Snap), Snap >= 0,
+       is_integer(Acked), Acked >= Snap, is_binary(Last) ->
+    {ok, #{epoch => Epoch, snap_sha => Sha, snap_count => Snap,
+           acked_count => Acked, last_sha => Last}};
+parse_watermark({Epoch, Sha})
+  when is_integer(Epoch), Epoch > 0, is_binary(Sha) ->
+    %% Legacy pre-delta watermark: snapshot only, no deltas.
+    {ok, #{epoch => Epoch, snap_sha => Sha, snap_count => legacy,
+           acked_count => legacy, last_sha => Sha}};
+parse_watermark(Other) ->
+    {error, {corrupt_watermark, Other}}.
 
 check_owner(App, Class, Id, Epoch) ->
     case owner_app(App, Class, Id) of
@@ -549,38 +684,94 @@ check_owner(App, Class, Id, Epoch) ->
 read_state_guarded(Class, Id) ->
     read_state_guarded_app("default", Class, Id).
 read_state_guarded_app(App, Class, Id) ->
+    case read_snapshot_app(App, Class, Id) of
+        {ok, #{current_epoch := Current, data := Data}} ->
+            {ok, Current, Data};
+        Other -> Other
+    end.
+
+%% Snapshot + delta bounds for the cell loader:
+%% {ok, #{current_epoch, snapshot_epoch, data, snap_count,
+%% acked_count, snap_sha, last_sha}} | not_found | {error, _}.
+%% snap_count/acked_count are `legacy` for pre-delta records
+%% (reader treats them as the snapshot's own count, no deltas).
+read_snapshot_app(App, Class, Id) ->
     case owner_app(App, Class, Id) of
         not_found -> {error, no_owner};
         {error, _} = E -> E;
         {ok, #{epoch := Epoch}} ->
             case s_get(epoch_key(App, Class, Id, Epoch)) of
                 {ok, _V, {nestd_acked, Epoch, Data}} ->
-                    {ok, Epoch, Data};
+                    snapshot_info(App, Class, Id, Epoch, Epoch,
+                                  Data);
                 {ok, _V, Legacy} ->
                     %% Pre-1.2.1 unwrapped current-epoch state.
-                    {ok, Epoch, Legacy};
-                not_found -> read_watermark(App, Class, Id, Epoch);
+                    snapshot_info(App, Class, Id, Epoch, Epoch,
+                                  Legacy);
+                not_found ->
+                    read_watermark_snapshot(App, Class, Id, Epoch);
                 {error, _} = E -> E
             end
+    end.
+
+snapshot_info(App, Class, Id, Current, SnapEpoch, Data) ->
+    Base = #{current_epoch => Current,
+             snapshot_epoch => SnapEpoch, data => Data},
+    case read_watermark_app(App, Class, Id) of
+        {ok, Wm = #{epoch := SnapEpoch}} ->
+            {ok, Base#{snap_count => maps:get(snap_count, Wm),
+                       acked_count => maps:get(acked_count, Wm),
+                       snap_sha => maps:get(snap_sha, Wm),
+                       last_sha => maps:get(last_sha, Wm)}};
+        {ok, _OtherEpochWm} ->
+            %% Snapshot newer than the watermark (crash between
+            %% snapshot put and watermark put): the snapshot
+            %% already covers every acked delta, none apply.
+            {ok, Base#{snap_count => legacy,
+                       acked_count => legacy,
+                       snap_sha => crypto:hash(
+                                     sha256, term_to_binary(Data)),
+                       last_sha => crypto:hash(
+                                     sha256, term_to_binary(Data))}};
+        not_found ->
+            {ok, Base#{snap_count => legacy,
+                       acked_count => legacy,
+                       snap_sha => crypto:hash(
+                                     sha256, term_to_binary(Data)),
+                       last_sha => crypto:hash(
+                                     sha256, term_to_binary(Data))}};
+        {error, _} = E -> E
     end.
 
 %% Fallback ONLY to the acked watermark epoch, hash-verified.
 %% No watermark / watermark is current-but-missing / hash
 %% mismatch = not_found, never an older epoch resurrected.
-read_watermark(App, Class, Id, Current) ->
-    case s_get(watermark_key(App, Class, Id)) of
-        {ok, _V, {WmEpoch, Sha}} when WmEpoch < Current ->
+read_watermark_snapshot(App, Class, Id, Current) ->
+    case read_watermark_app(App, Class, Id) of
+        {ok, Wm = #{epoch := WmEpoch, snap_sha := Sha}}
+          when WmEpoch < Current ->
             case s_get(epoch_key(App, Class, Id, WmEpoch)) of
                 {ok, _V2, {nestd_acked, WmEpoch, Data}} ->
-                    case crypto:hash(sha256, term_to_binary(Data)) =:= Sha of
-                        true -> {ok, Current, Data};
+                    case crypto:hash(sha256,
+                                     term_to_binary(Data)) =:= Sha of
+                        true ->
+                            {ok, #{current_epoch => Current,
+                                   snapshot_epoch => WmEpoch,
+                                   data => Data,
+                                   snap_count =>
+                                       maps:get(snap_count, Wm),
+                                   acked_count =>
+                                       maps:get(acked_count, Wm),
+                                   snap_sha => Sha,
+                                   last_sha =>
+                                       maps:get(last_sha, Wm)}};
                         false -> {error, acked_state_corrupt}
                     end;
                 {ok, _V2, _Legacy} -> not_found;
                 not_found -> not_found;
                 {error, _} = E -> E
             end;
-        {ok, _V, _} -> not_found;
+        {ok, _} -> not_found;
         not_found -> not_found;
         {error, _} = E -> E
     end.

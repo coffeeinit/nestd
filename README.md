@@ -133,7 +133,7 @@ every row are in [How to use](#how-to-use-every-subsystem).
 
 | Subsystem | What it does | Surface |
 |---|---|---|
-| Cell | Named `gen_statem` actor: persisted state, inbox, alarm, hibernation, constructor rerun, delete/GC | CLI, HTTP, Erlang `nestd_router` |
+| Cell | Named `gen_statem` actor: persisted state (incremental delta records + snapshot compaction, `cell_delta_compact_after`), inbox, alarm, hibernation, constructor rerun, delete/GC | CLI, HTTP, Erlang `nestd_router` |
 | Fleet | Node lease, cell ownership claim/renew/release, epoch fencing, self-fence on loss, takeover | HTTP owner lookup, Erlang `nestd_fleet`, soak script |
 | Bucket CAS | Conditional-write ownership/proof store (SeaweedFS S3, If-Match/If-None-Match); local fsync store fallback | Erlang `nestd_store`/`nestd_bucket_store`, `verify-bucket.sh`, `diagnose` |
 | Output gate | Reply released only after durability proof + ownership epoch re-read; group commit coalesces replies per cell+epoch | Erlang `nestd_gate` (internal to cell replies) |

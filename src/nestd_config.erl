@@ -106,6 +106,7 @@ known_keys() ->
      "container_backend", "docker_socket", "podman_socket",
      "container_image", "features",
      "cell_history_cap", "cell_history_max_bytes",
+     "cell_delta_compact_after",
      "max_resident_cells",
      "guest_max_output_bytes", "sqlite_max_output_bytes",
      "max_connections", "http_rate_per_sec",

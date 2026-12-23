@@ -192,27 +192,7 @@ reg_delete(Key) ->
 peek_state(Class, Id) ->
     case lookup({"default", Class, Id}) of
         {ok, Pid} -> nestd_cell:get_state(Pid);
-        none ->
-            case nestd_fleet:read_state_guarded(Class, Id) of
-                {ok, _Epoch, S} when is_map(S), is_map_key(count, S),
-                                     is_map_key(messages, S) -> {ok, S};
-                _ ->
-                    Key = "cells/" ++ Class ++ "/" ++ Id ++ "/state",
-                    case nestd_store:get(Key) of
-                        {ok, _V, S} when is_map(S),
-                                         is_map_key(count, S),
-                                         is_map_key(messages, S),
-                                         is_integer(map_get(count, S)),
-                                         is_list(map_get(messages, S)) ->
-                            {ok, S};
-                        %% Valid term, wrong shape: corrupt,
-                        %% never a state the caller trusts.
-                        {ok, _V, _WrongShape} ->
-                            {error, {corrupt, Key}};
-                        not_found -> not_found;
-                        {error, _} = E -> E
-                    end
-            end
+        none -> nestd_cell:peek_persisted("default", Class, Id)
     end.
 
 set_alarm(_Class, _Id, Ms) when not is_integer(Ms); Ms < 0 ->
@@ -260,13 +240,17 @@ delete_cell(App, Class, Id) ->
     Key = {App, Class, Id},
     {ok, go} = gen_server:call(?MODULE, {delete, Key},
                                ?CALL_TIMEOUT),
+    %% Fleet keys first (snapshot/deltas/watermark/ownership,
+    %% reachable in bucket mode too), then the local prefix
+    %% sweep for any older local orphans.
+    {ok, FleetN} = nestd_cell:delete_persisted(App, Class, Id),
     Prefix = case App of "default" -> "cells/" ++ Class ++ "/" ++ Id;
                          _ -> "apps/" ++ App ++ "/cells/" ++ Class ++ "/" ++ Id end,
     Keys = nestd_store:list(Prefix),
     [nestd_store:delete(K) || K <- Keys],
     _ = (catch nestd_waker:delete_hint(Class, Id)),
     gen_server:cast(?MODULE, {delete_done, Key, self()}),
-    {ok, length(Keys)}.
+    {ok, FleetN + length(Keys)}.
 
 %% Superseded epoch state keys eligible for GC (dry-run, no delete).
 gc_dry_run() ->

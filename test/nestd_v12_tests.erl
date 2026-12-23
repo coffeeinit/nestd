@@ -45,7 +45,7 @@ run() ->
              sql_chaos, sql_concurrent_stress,
              queue_concurrent_stress, http_fuzz_corpus,
              http_route_errors_typed, security_regressions,
-             activation_supervision,
+             activation_supervision, incremental_persist,
              ws_fuzz_corpus,
              kill9_during_writes, disk_full_typed],
     [begin io:format("v12 ~p~n", [T]), ok = ?MODULE:T() end || T <- Tests],
@@ -1177,6 +1177,212 @@ activation_supervision_body() ->
     ?assertEqual(1, maps:get(count, SD)),
     ok.
 
+
+
+%% Flaw 9b: incremental persist. Delta records + ack watermark
+%% on the hot path; snapshot at activation/compaction/shed.
+incremental_persist() ->
+    SavedLease = application:get_env(nestd, lease_ttl_ms),
+    SavedCompact = application:get_env(nestd,
+                                       cell_delta_compact_after),
+    application:set_env(nestd, lease_ttl_ms, 60000),
+    application:set_env(nestd, cell_delta_compact_after, 1000),
+    try incremental_persist_body()
+    after
+        restore_env(lease_ttl_ms, SavedLease),
+        restore_env(cell_delta_compact_after, SavedCompact)
+    end.
+
+restore_env(Key, {ok, V}) -> application:set_env(nestd, Key, V);
+restore_env(Key, undefined) -> application:unset_env(nestd, Key).
+
+delta_keys(Class, Id) ->
+    [K || K <- nestd_store:list("cells/" ++ Class ++ "/" ++ Id),
+          string:find(K, "/delta/") =/= nomatch].
+
+kill_cell(Pid) ->
+    Ref = erlang:monitor(process, Pid),
+    exit(Pid, kill),
+    receive {'DOWN', Ref, process, Pid, _} -> ok
+    after 10000 -> error(cell_kill_timeout) end.
+
+incremental_persist_body() ->
+    %% Crash recovery: 30 delta messages, kill without shed,
+    %% dormant peek and reactivation are exact, no duplicates.
+    {ok, P1} = nestd_cell:start("default", "delta1", "c"),
+    [{ok, _} = nestd_cell:message(
+                 P1, <<"m-", (integer_to_binary(I))/binary>>)
+     || I <- lists:seq(1, 30)],
+    ?assertEqual(30, length(delta_keys("delta1", "c"))),
+    kill_cell(P1),
+    {ok, Peek} = nestd_cell:peek_persisted("default", "delta1",
+                                           "c"),
+    ?assertEqual(30, maps:get(count, Peek)),
+    ?assertEqual(30, length(maps:get(messages, Peek))),
+    {ok, P2} = nestd_cell:start("default", "delta1", "c"),
+    {ok, S31} = nestd_cell:message(P2, <<"m-31">>),
+    ?assertEqual(31, maps:get(count, S31)),
+    ?assertEqual(2, maps:get(activations, S31)),
+    ?assertEqual(31, length(maps:get(messages, S31))),
+    %% Init snapshot compacted the loaded deltas; only the
+    %% post-reactivation delta remains.
+    ?assertEqual(1, length(delta_keys("delta1", "c"))),
+    ok = nestd_cell:shed(P2),
+    ?assertEqual([], delta_keys("delta1", "c")),
+    %% Compaction threshold: snapshot every 5, deltas cleaned.
+    application:set_env(nestd, cell_delta_compact_after, 5),
+    {ok, P3} = nestd_cell:start("default", "delta2", "c"),
+    [{ok, _} = nestd_cell:message(P3, <<"x">>)
+     || _ <- lists:seq(1, 12)],
+    ?assertEqual(2, length(delta_keys("delta2", "c"))),
+    kill_cell(P3),
+    {ok, Peek2} = nestd_cell:peek_persisted("default", "delta2",
+                                            "c"),
+    ?assertEqual(12, maps:get(count, Peek2)),
+    application:set_env(nestd, cell_delta_compact_after, 1000),
+    %% Alarm dedup rides the delta: redelivery after crash
+    %% still counts once.
+    {ok, P4} = nestd_cell:start("default", "delta3", "c"),
+    {ok, SA1} = nestd_cell:message(
+                  P4, {nestd_alarm, <<"d1">>, <<"alarm-x">>}),
+    ?assertEqual(1, maps:get(count, SA1)),
+    {ok, SA2} = nestd_cell:message(
+                  P4, {nestd_alarm, <<"d1">>, <<"alarm-x">>}),
+    ?assertEqual(1, maps:get(count, SA2)),
+    kill_cell(P4),
+    {ok, P5} = nestd_cell:start("default", "delta3", "c"),
+    {ok, SA3} = nestd_cell:message(
+                  P5, {nestd_alarm, <<"d1">>, <<"alarm-x">>}),
+    ?assertEqual(1, maps:get(count, SA3)),
+    ok = nestd_cell:shed(P5),
+    %% Constructor custom keys survive delta + compaction.
+    ok = nestd_cell:register_constructor(
+           "delta4",
+           fun(#{state := St}) ->
+                   {ok, St#{custom => maps:get(custom, St,
+                                                keep)}}
+           end),
+    application:set_env(nestd, cell_delta_compact_after, 3),
+    {ok, P6} = nestd_cell:start("default", "delta4", "c"),
+    [{ok, _} = nestd_cell:message(P6, <<"y">>)
+     || _ <- lists:seq(1, 7)],
+    kill_cell(P6),
+    {ok, P7} = nestd_cell:start("default", "delta4", "c"),
+    {ok, S7} = nestd_cell:get_state(P7),
+    ?assertEqual(7, maps:get(count, S7)),
+    ?assertEqual(keep, maps:get(custom, S7)),
+    ok = nestd_cell:shed(P7),
+    ok = nestd_cell:unregister_constructor("delta4"),
+    application:set_env(nestd, cell_delta_compact_after, 1000),
+    %% Oversized message: placeholder delta recovers exact.
+    SavedBytes = application:get_env(nestd,
+                                     cell_history_max_bytes),
+    application:set_env(nestd, cell_history_max_bytes, 4096),
+    try
+        {ok, P8} = nestd_cell:start("default", "delta5", "c"),
+        Big = binary:copy(<<"b">>, 10000),
+        {ok, _} = nestd_cell:message(P8, Big),
+        kill_cell(P8),
+        {ok, Peek5} = nestd_cell:peek_persisted(
+                        "default", "delta5", "c"),
+        ?assertEqual(1, maps:get(count, Peek5)),
+        [Entry5] = maps:get(messages, Peek5),
+        ?assertEqual(true, maps:get(<<"truncated">>, Entry5))
+    after
+        restore_env(cell_history_max_bytes, SavedBytes)
+    end,
+    %% Stale epoch: fenced delta write refused, unacked delta
+    %% record never applied by the new owner epoch reader.
+    {ok, P9} = nestd_cell:start("default", "delta6", "c"),
+    [{ok, _} = nestd_cell:message(P9, <<"z">>)
+     || _ <- lists:seq(1, 3)],
+    {ok, #{epoch := Epoch6}} = nestd_fleet:owner("delta6", "c"),
+    kill_cell(P9),
+    {ok, _} = nestd_fleet:force_expire_cell("delta6", "c"),
+    {ok, Epoch6b} = nestd_fleet:claim_cell("delta6", "c",
+                                           "other-node"),
+    ?assertEqual(Epoch6 + 1, Epoch6b),
+    FakeRec = #{v => 1, epoch => Epoch6, count => 4,
+                entry => <<"stale">>, alarm => none,
+                prev => <<0:256>>},
+    FakeSha = crypto:hash(sha256, term_to_binary(FakeRec)),
+    ?assertMatch({error, {stale_epoch, _, _}},
+                 nestd_fleet:write_delta_guarded_app(
+                   "default", "delta6", "c", Epoch6, 4,
+                   {nestd_delta, FakeRec, FakeSha},
+                   {nestd_wm, Epoch6, <<0:256>>, 0, 4, FakeSha})),
+    %% Even a directly planted unacked record is not applied:
+    %% the watermark ack bound is 3.
+    DeltaKey4 = "cells/delta6/c/epoch-" ++
+                integer_to_list(Epoch6) ++
+                "/delta/000000000004",
+    {ok, _} = nestd_store:put(DeltaKey4,
+                              {nestd_delta, FakeRec, FakeSha}),
+    {ok, Peek6} = nestd_cell:peek_persisted("default", "delta6",
+                                            "c"),
+    ?assertEqual(3, maps:get(count, Peek6)),
+    %% Delete cleans snapshot, deltas, watermark, ownership.
+    {ok, _} = nestd_cell:delete_persisted("default", "delta6",
+                                          "c"),
+    ?assertEqual([], nestd_store:list("cells/delta6/c")),
+    ?assertEqual(not_found,
+                 nestd_cell:peek_persisted("default", "delta6",
+                                           "c")),
+    %% Gap in acked deltas: typed corrupt, never fresh state.
+    {ok, P10} = nestd_cell:start("default", "delta7", "c"),
+    [{ok, _} = nestd_cell:message(P10, <<"g">>)
+     || _ <- lists:seq(1, 3)],
+    {ok, #{epoch := Epoch7}} = nestd_fleet:owner("delta7", "c"),
+    kill_cell(P10),
+    GapKey = "cells/delta7/c/epoch-" ++
+             integer_to_list(Epoch7) ++ "/delta/000000000002",
+    ok = nestd_store:delete(GapKey),
+    ?assertMatch({error, {corrupt_delta_gap, _, _, _, 2}},
+                 nestd_cell:peek_persisted("default", "delta7",
+                                           "c")),
+    ?assertMatch({error, {corrupt_state, _}},
+                 nestd_cell:start("default", "delta7", "c")),
+    {ok, _} = nestd_cell:delete_persisted("default", "delta7",
+                                          "c"),
+    %% SQLite backend: same delta semantics, snapshot in
+    %% SQLite, deltas through the fleet store.
+    SavedBackend = application:get_env(nestd,
+                                       cell_state_backend),
+    application:set_env(nestd, cell_state_backend, sqlite),
+    try
+        {ok, P11} = nestd_cell:start("default", "delta8", "c"),
+        [{ok, _} = nestd_cell:message(P11, <<"s">>)
+         || _ <- lists:seq(1, 6)],
+        kill_cell(P11),
+        {ok, Peek8} = nestd_cell:peek_persisted(
+                        "default", "delta8", "c"),
+        ?assertEqual(6, maps:get(count, Peek8)),
+        {ok, P12} = nestd_cell:start("default", "delta8", "c"),
+        {ok, S12} = nestd_cell:message(P12, <<"s7">>),
+        ?assertEqual(7, maps:get(count, S12)),
+        ok = nestd_cell:shed(P12)
+    after
+        restore_env(cell_state_backend, SavedBackend)
+    end,
+    %% Bytes: history-heavy cell, one delta record vs the
+    %% full snapshot state it replaces on the hot path.
+    {ok, P13} = nestd_cell:start("default", "delta9", "c"),
+    Chunk = binary:copy(<<"h">>, 1000),
+    [{ok, _} = nestd_cell:message(P13, Chunk)
+     || _ <- lists:seq(1, 50)],
+    {ok, S13} = nestd_cell:get_state(P13),
+    FullBytes = erlang:external_size(S13),
+    {ok, #{epoch := Epoch9}} = nestd_fleet:owner("delta9", "c"),
+    DeltaFile = filename:join(
+                  [nestd_store:dir(), "cells", "delta9", "c",
+                   "epoch-" ++ integer_to_list(Epoch9), "delta",
+                   "000000000050"]),
+    DeltaBytes = filelib:file_size(DeltaFile),
+    io:format("delta bytes: full_state=~p delta_record=~p~n",
+              [FullBytes, DeltaBytes]),
+    ?assert(DeltaBytes * 10 < FullBytes),
+    ok = nestd_cell:shed(P13),
+    ok.
 
 ws_fuzz_corpus() ->
     WsPid = whereis(nestd_ws),

@@ -51,7 +51,20 @@
   `max_resident_cells` (LRU shed before activating beyond it;
   `nestd_pressure:enforce_cap/1` sheds on demand, latch and
   rebalance remain fleet-level pure decisions).
-- Deferred to patch 2b: incremental cell persist.
+- Incremental cell persist (patch 2b, flaw 9b): the hot
+  message path writes one small delta record plus an ack
+  watermark instead of rewriting the full state twice
+  (guarded + mirror). Snapshots are written at activation,
+  shed/idle/terminate, alarm fire, and every
+  `cell_delta_compact_after` messages (default 100; 0 =
+  snapshot every message). Readers apply acked deltas in
+  count order over the snapshot, verifying a hash chain;
+  gap/hash/count mismatch is a typed corrupt error, never a
+  silent fresh state. A stale owner's delta is fenced by
+  owner checks and by the ack bound: an unacked record is
+  never applied. Reply still waits for durability (delta +
+  watermark). SQLite backend shares the same delta/fencing
+  semantics; only the snapshot copy lives in SQLite.
 
 ## 1.3.1 (2026-12-22) — separate subsystem suite
 

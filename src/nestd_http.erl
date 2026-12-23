@@ -660,6 +660,8 @@ route2(<<"GET">>, Segs, Path0, _) ->
         [<<"cell">>, Class, Id, <<"state">>] ->
             case nestd_router:peek_state(b2l(Class), b2l(Id)) of
                 not_found -> json(404, #{error => <<"cell_not_found">>});
+                {error, _} ->
+                    json(503, #{error => <<"store_unavailable">>});
                 {ok, State} ->
                     case page_params(Path0) of
                         {error, bad_query} ->

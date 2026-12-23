@@ -25,6 +25,7 @@
 -behaviour(gen_statem).
 -export([start_link/2, start_link/3, start_link/4, start/3,
          message/2, get_state/1, set_alarm/2,
+         peek_persisted/3, delete_persisted/3,
          shed/1, shed_async/1, register_constructor/2, register_constructor/3,
          unregister_constructor/1, unregister_constructor/2,
          constructor/1, constructor/2,
@@ -190,14 +191,16 @@ init({App, Class, Id, Opts}) ->
         {error, Reason} -> {stop, {shutdown, {ownership_refused, Reason}}}
     end.
 init_claimed(App, Class, Id, Epoch, Opts) ->
-    Loaded = case (catch load_state(App, Class, Id)) of
-                 {'EXIT', LoadReason} ->
-                     %% Corrupt persisted state is a typed
-                     %% activation refusal, never a crash and
-                     %% never a silently fresh cell.
-                     throw({corrupt_state, LoadReason});
-                 S -> normalize(S)
-             end,
+    {Loaded, LoadMeta} =
+        case load_persisted_info(App, Class, Id) of
+            {ok, S, Meta} -> {normalize(S), Meta};
+            not_found -> {normalize(#{}), #{}};
+            {error, LoadReason} ->
+                %% Corrupt persisted state is a typed
+                %% activation refusal, never a crash and
+                %% never a silently fresh cell.
+                throw({corrupt_state, LoadReason})
+        end,
     Activation = maps:get(activations, Loaded, 0) + 1,
     State0 = Loaded#{activations := Activation},
     Context = #{app => App, class => Class, id => Id,
@@ -212,13 +215,18 @@ init_claimed(App, Class, Id, Epoch, Opts) ->
                             inbox => HistInbox},
             Idle = application:get_env(nestd, idle_ms, 60000),
             D = #{app => App, class => Class, id => Id,
-                  state => State, idle => Idle, epoch => Epoch},
+                  state => State, idle => Idle, epoch => Epoch,
+                  snap_count => 0, snap_sha => <<>>,
+                  last_sha => <<>>, deltas_since => 0,
+                  prev_delta => maps:get(prev_delta, LoadMeta,
+                                         none)},
             schedule_renew(),
-            %% Persist immediately so the activation (and any
-            %% constructor state change) is durable even if the
-            %% cell is shed before its first message.
-            case persist(D) of
-                ok ->
+            %% Persist a full snapshot immediately so the
+            %% activation (and any constructor state change) is
+            %% durable even if the cell is shed before its first
+            %% message; this also compacts any loaded deltas.
+            case persist_snapshot(D) of
+                {ok, D2} ->
                     case maps:get(router_register, Opts, false) of
                         true ->
                             case whereis(nestd_router) of
@@ -230,7 +238,7 @@ init_claimed(App, Class, Id, Epoch, Opts) ->
                             end;
                         false -> ok
                     end,
-                    {ok, resident, D, [{state_timeout, Idle, idle}]};
+                    {ok, resident, D2, [{state_timeout, Idle, idle}]};
                 {error, Reason} -> {stop, {shutdown, {persist_refused, Reason}}}
             end;
         {error, Reason} ->
@@ -262,6 +270,8 @@ handle_event({call, From}, {message, {nestd_alarm, DeliveryId, Msg}},
              resident, D = #{state := S}) ->
     %% Idempotent alarm delivery (waker fire-then-delete may
     %% redeliver after a crash): same delivery id counts once.
+    %% The delivery id rides in the delta record, so dedup
+    %% survives a crash before compaction.
     Seen = maps:get(seen_alarms, S, []),
     case lists:member(DeliveryId, Seen) of
         true ->
@@ -269,30 +279,11 @@ handle_event({call, From}, {message, {nestd_alarm, DeliveryId, Msg}},
                              {state_timeout, maps:get(idle, D), idle}]};
         false ->
             S1 = S#{seen_alarms => cap_list(Seen ++ [DeliveryId], 100)},
-            handle_event({call, From}, {message, Msg}, resident,
-                         D#{state := S1})
+            handle_message(From, Msg, DeliveryId, D#{state := S1})
     end;
-handle_event({call, From}, {message, Msg}, resident, D = #{state := S}) ->
-    Cap = application:get_env(nestd, cell_history_cap, 1000),
-    Entry = history_entry(Msg),
-    {Messages, Inbox} =
-        trim_history(cap_list(maps:get(messages, S) ++ [Entry], Cap),
-                     cap_list(maps:get(inbox, S) ++ [Entry], Cap)),
-    S2 = S#{count := maps:get(count, S) + 1,
-            messages := Messages,
-            inbox := Inbox},
-    D2 = D#{state := S2},
-    case persist(D2) of
-        ok ->
-            catch nestd_telemetry:inc(cell_messages),
-            {keep_state, D2, [{reply, From, {ok, S2}},
-                              {state_timeout, maps:get(idle, D), idle}]};
-        {error, Reason} ->
-            %% Fenced mid-message: reply is an error, never a
-            %% success for an unpersisted write; cell stops.
-            {stop_and_reply, {shutdown, {persist_refused, Reason}},
-             [{reply, From, {error, {persist_refused, Reason}}}], D2}
-    end;
+handle_event({call, From}, {message, Msg}, resident, D) ->
+    handle_message(From, Msg, none, D);
+
 handle_event({call, From}, get_state, resident, D) ->
     {keep_state, D, [{reply, From, {ok, maps:get(state, D)}},
                      {state_timeout, maps:get(idle, D), idle}]};
@@ -317,9 +308,10 @@ handle_event(cast, {set_alarm, Ms}, resident, D)
 handle_event(cast, {set_alarm, _BadMs}, resident, D) ->
     {keep_state, D};
 handle_event({call, From}, shed, resident, D) ->
-    persist(D), {stop_and_reply, normal, [{reply, From, ok}], D};
+    _ = persist_snapshot(D),
+    {stop_and_reply, normal, [{reply, From, ok}], D};
 handle_event(cast, shed, resident, D) ->
-    persist(D), {stop, normal};
+    _ = persist_snapshot(D), {stop, normal};
 handle_event(info, renew_ownership, resident, D) ->
     case nestd_fleet:renew_cell(maps:get(app, D), maps:get(class, D),
                                 maps:get(id, D), maps:get(epoch, D, 0)) of
@@ -349,85 +341,375 @@ handle_event(info, alarm_fire, resident, D = #{state := S}) ->
                               Cap),
                      maps:get(inbox, S)),
     S2 = S#{messages := Messages, inbox := Inbox},
-    D2 = D#{state := S2}, persist(D2),
-    {keep_state, D2, [{state_timeout, maps:get(idle, D), idle}]};
+    D2 = D#{state := S2},
+    %% Alarm fire appends without a count increment, so it
+    %% cannot ride a count-keyed delta: full snapshot.
+    D3 = case persist_snapshot(D2) of
+             {ok, Dx} -> Dx;
+             {error, _} -> D2
+         end,
+    {keep_state, D3, [{state_timeout, maps:get(idle, D), idle}]};
 handle_event(state_timeout, idle, resident, D) ->
-    persist(D), {stop, normal};
+    _ = persist_snapshot(D), {stop, normal};
 handle_event(_, _, _, D) -> {keep_state, D}.
+
+handle_message(From, Msg, AlarmId, D = #{state := S}) ->
+    Cap = application:get_env(nestd, cell_history_cap, 1000),
+    Entry = history_entry(Msg),
+    {Messages, Inbox} =
+        trim_history(cap_list(maps:get(messages, S) ++ [Entry], Cap),
+                     cap_list(maps:get(inbox, S) ++ [Entry], Cap)),
+    S2 = S#{count := maps:get(count, S) + 1,
+            messages := Messages,
+            inbox := Inbox},
+    D2 = D#{state := S2},
+    case persist_message(D2, Entry, AlarmId) of
+        {ok, D3} ->
+            catch nestd_telemetry:inc(cell_messages),
+            {keep_state, D3, [{reply, From, {ok, S2}},
+                              {state_timeout, maps:get(idle, D), idle}]};
+        {error, Reason} ->
+            %% Fenced mid-message: reply is an error, never a
+            %% success for an unpersisted write; cell stops.
+            {stop_and_reply, {shutdown, {persist_refused, Reason}},
+             [{reply, From, {error, {persist_refused, Reason}}}], D2}
+    end.
 
 %% State backend: app env cell_state_backend = term (default,
 %% store file) | sqlite (nestd_cell_state, term fallback when
 %% sqlite3 is absent). SQLite file: <store_dir>/cell-state.db.
+%%
+%% Incremental persist (flaw 9b): the hot message path writes
+%% one small delta record per message instead of the full
+%% state. A snapshot (guarded epoch state + mirror/sqlite) is
+%% written at activation, on shed/idle/terminate/alarm-fire,
+%% and every cell_delta_compact_after messages (default 100;
+%% 0 = snapshot every message, deltas off). Delta records live
+%% in the writer's epoch partition
+%% (epoch-<E>/delta/<count>) and become visible only through
+%% the ack watermark {snap_count, acked_count, last_sha}:
+%% readers apply acked deltas in count order on top of the
+%% snapshot, verifying the hash chain (each delta hashes its
+%% content and links the previous hash, starting at the
+%% snapshot hash). A gap, hash mismatch or count mismatch is
+%% a typed corrupt error, never a silent fresh state. A stale
+%% owner's delta is fenced twice: owner checks before/after
+%% the write, and an unacked record past acked_count is never
+%% applied by a new owner. Reply is released only after the
+%% delta record AND its watermark ack are durable, exactly as
+%% the old full persist fsynced before replying.
+%% SQLite backend: snapshots are saved to SQLite (wrapped
+%% with their epoch), deltas still go through the fleet store
+%% (the fencing authority), so both backends share identical
+%% durability/fencing/recovery semantics; only the snapshot
+%% copy location differs.
+
 load_state(App, Class, Id) ->
-    Default = #{count => 0, messages => [], inbox => [], activations => 0},
-    case application:get_env(nestd, cell_state_backend, term) of
-        sqlite ->
-            case nestd_cell_state:load(sqlite_path(),
-                                         key(App, Class, Id)) of
-                {ok, S, _Backend} ->
-                    case valid_state(S) of
-                        true -> S;
-                        false -> error({corrupt_cell_state,
-                                        key(App, Class, Id)})
-                    end;
-                not_found -> Default;
-                {error, _} = E -> error(E)
-            end;
-        _ ->
-            case nestd_fleet:read_state_guarded_app(App, Class, Id) of
-                {ok, _Epoch, S} when is_map(S),
-                                     is_map_key(count, S),
-                                     is_map_key(messages, S) ->
-                    case valid_state(S) of
-                        true -> S;
-                        false -> load_mirror(App, Class, Id,
-                                             Default)
-                    end;
-                %% Guarded payload may be gate-proof ack data,
-                %% not cell state: fall back to plain mirror.
-                _ -> load_mirror(App, Class, Id, Default)
-            end
+    case load_persisted_info(App, Class, Id) of
+        {ok, S, _Meta} -> S;
+        not_found ->
+            #{count => 0, messages => [], inbox => [],
+              activations => 0};
+        {error, Reason} -> error(Reason)
     end.
 
-load_mirror(App, Class, Id, Default) ->
+%% Dormant read for router peek: snapshot + acked deltas.
+peek_persisted(App, Class, Id) ->
+    case load_persisted_info(norm(App), norm(Class), norm(Id)) of
+        {ok, S, _Meta} -> {ok, normalize(S)};
+        Other -> Other
+    end.
+
+%% Delete snapshot/delta/watermark/mirror/ownership keys plus
+%% the SQLite snapshot. Router also sweeps the local prefix.
+delete_persisted(App, Class, Id) ->
+    A = norm(App), C = norm(Class), I = norm(Id),
+    _ = (catch nestd_cell_state:delete(sqlite_path(),
+                                       key(A, C, I))),
+    nestd_fleet:delete_cell_keys_app(A, C, I).
+
+load_persisted_info(App, Class, Id) ->
+    case application:get_env(nestd, cell_state_backend, term) of
+        sqlite -> load_sqlite_info(App, Class, Id);
+        _ -> load_term_info(App, Class, Id)
+    end.
+
+load_term_info(App, Class, Id) ->
+    case nestd_fleet:read_snapshot_app(App, Class, Id) of
+        {ok, Info = #{data := Data}} ->
+            case valid_state(Data) of
+                true ->
+                    apply_deltas(App, Class, Id, Data,
+                                 maps:get(snapshot_epoch, Info),
+                                 maps:get(snap_count, Info),
+                                 maps:get(acked_count, Info),
+                                 maps:get(snap_sha, Info),
+                                 maps:get(last_sha, Info));
+                false ->
+                    %% Guarded payload may be gate-proof ack
+                    %% data, not cell state: plain mirror.
+                    load_mirror_info(App, Class, Id)
+            end;
+        not_found -> load_mirror_info(App, Class, Id);
+        {error, no_owner} -> load_mirror_info(App, Class, Id);
+        {error, acked_state_corrupt} ->
+            %% Epoch snapshot was overwritten by gate ack
+            %% data; mirror snapshot + acked deltas is exact.
+            load_mirror_info(App, Class, Id);
+        {error, _} = E -> E
+    end.
+
+load_mirror_info(App, Class, Id) ->
     Key = key(App, Class, Id),
     case nestd_store:get(Key) of
         {ok, _V, S} ->
             case valid_state(S) of
-                true -> S;
-                false -> error({corrupt_cell_state, Key})
+                true -> apply_watermark_deltas(App, Class, Id,
+                                               S, unknown);
+                false -> {error, {corrupt_cell_state, Key}}
             end;
-        not_found -> Default;
-        {error, _} = E -> error(E)
+        not_found -> no_snapshot(App, Class, Id);
+        {error, _} = E -> E
+    end.
+
+load_sqlite_info(App, Class, Id) ->
+    Key = key(App, Class, Id),
+    case nestd_cell_state:load(sqlite_path(), Key) of
+        {ok, Stored, _Backend} ->
+            {Epoch, S} = case Stored of
+                             {nestd_snapshot, E, St} -> {E, St};
+                             St -> {unknown, St}
+                         end,
+            case valid_state(S) of
+                true -> apply_watermark_deltas(App, Class, Id,
+                                               S, Epoch);
+                false -> {error, {corrupt_cell_state, Key}}
+            end;
+        not_found -> no_snapshot(App, Class, Id);
+        {error, _} = E -> E
+    end.
+
+%% No snapshot anywhere: fresh cell, unless acked deltas exist
+%% without their snapshot -- that is corruption, not fresh.
+no_snapshot(App, Class, Id) ->
+    case nestd_fleet:read_watermark_app(App, Class, Id) of
+        {ok, #{snap_count := Snap, acked_count := Acked}}
+          when is_integer(Snap), is_integer(Acked),
+               Acked > Snap ->
+            {error, {corrupt_delta_without_snapshot,
+                     App, Class, Id}};
+        _ -> not_found
+    end.
+
+%% Snapshot from mirror/sqlite: deltas apply only when the
+%% watermark provably describes this snapshot (epoch + hash +
+%% count), or are already covered by it.
+apply_watermark_deltas(App, Class, Id, S, Epoch) ->
+    Count = maps:get(count, S, 0),
+    case nestd_fleet:read_watermark_app(App, Class, Id) of
+        {ok, #{epoch := WEpoch, snap_sha := Sha,
+                    snap_count := Snap, acked_count := Acked,
+                    last_sha := Last}} ->
+            ShaOk = crypto:hash(sha256, term_to_binary(S)) =:= Sha,
+            EpochOk = Epoch =:= unknown orelse Epoch =:= WEpoch,
+            if is_integer(Snap) andalso Snap =:= Count
+               andalso ShaOk andalso EpochOk ->
+                   apply_deltas(App, Class, Id, S, WEpoch, Snap,
+                                Acked, Sha, Last);
+               is_integer(Acked) andalso Acked =< Count ->
+                   {ok, S, #{}};
+               Snap =:= legacy ->
+                   {ok, S, #{}};
+               true ->
+                   {error, {corrupt_delta_snapshot_mismatch,
+                            App, Class, Id}}
+            end;
+        not_found -> {ok, S, #{}};
+        {error, _} = E -> E
+    end.
+
+apply_deltas(App, Class, Id, State, Epoch, Snap0, Acked0,
+             SnapSha, LastSha) ->
+    Count = maps:get(count, State, 0),
+    Snap = case Snap0 of legacy -> Count; _ -> Snap0 end,
+    Acked = case Acked0 of legacy -> Count; _ -> Acked0 end,
+    Meta = case Acked > Snap of
+               true -> #{prev_delta => {Epoch, Snap, Acked}};
+               false -> #{}
+           end,
+    if Acked =< Count ->
+            %% Snapshot already covers every acked delta
+            %% (compaction crash window / newer snapshot).
+            {ok, State, Meta};
+       Snap =/= Count ->
+            {error, {corrupt_delta_snapshot_mismatch,
+                     App, Class, Id, Snap, Count}};
+       true ->
+            case crypto:hash(sha256, term_to_binary(State))
+                 =:= SnapSha of
+                false ->
+                    {error, {corrupt_delta_snapshot_hash,
+                             App, Class, Id}};
+                true ->
+                    apply_delta_range(App, Class, Id, State,
+                                      Epoch, Snap + 1, Acked,
+                                      SnapSha, LastSha, Meta)
+            end
+    end.
+
+apply_delta_range(_App, _Class, _Id, State, _Epoch, N, Acked,
+                  PrevSha, LastSha, Meta) when N > Acked ->
+    case PrevSha =:= LastSha of
+        true -> {ok, State, Meta};
+        false -> {error, {corrupt_delta_chain_head, Acked}}
+    end;
+apply_delta_range(App, Class, Id, State, Epoch, N, Acked,
+                  PrevSha, LastSha, Meta) ->
+    case nestd_fleet:read_delta_app(App, Class, Id, Epoch, N) of
+        {ok, {nestd_delta, Rec, Sha}} when is_map(Rec) ->
+            Valid = maps:get(v, Rec, 0) =:= 1 andalso
+                    maps:get(epoch, Rec, 0) =:= Epoch andalso
+                    maps:get(count, Rec, 0) =:= N andalso
+                    maps:get(prev, Rec, <<>>) =:= PrevSha andalso
+                    crypto:hash(sha256, term_to_binary(Rec))
+                        =:= Sha,
+            case Valid of
+                true ->
+                    S2 = apply_delta_entry(
+                           State, maps:get(entry, Rec, <<>>),
+                           maps:get(alarm, Rec, none), N),
+                    apply_delta_range(App, Class, Id, S2, Epoch,
+                                      N + 1, Acked, Sha, LastSha,
+                                      Meta);
+                false ->
+                    {error, {corrupt_delta, App, Class, Id, N}}
+            end;
+        {ok, _Other} ->
+            {error, {corrupt_delta, App, Class, Id, N}};
+        not_found ->
+            {error, {corrupt_delta_gap, App, Class, Id, N}};
+        {error, _} = E -> E
+    end.
+
+apply_delta_entry(S, Entry, AlarmId, N) ->
+    Cap = application:get_env(nestd, cell_history_cap, 1000),
+    {Messages, Inbox} =
+        trim_history(cap_list(maps:get(messages, S, [])
+                              ++ [Entry], Cap),
+                     cap_list(maps:get(inbox, S, [])
+                              ++ [Entry], Cap)),
+    S1 = S#{count := N, messages := Messages, inbox := Inbox},
+    case AlarmId of
+        none -> S1;
+        _ -> S1#{seen_alarms =>
+                     cap_list(maps:get(seen_alarms, S, [])
+                              ++ [AlarmId], 100)}
     end.
 
 sqlite_path() -> filename:join(nestd_store:dir(), "cell-state.db").
 
-persist(D = #{app := A, class := C, id := I, state := S}) ->
+delta_compact_after() ->
+    case application:get_env(nestd, cell_delta_compact_after,
+                             100) of
+        I when is_integer(I), I >= 0 -> I;
+        _ -> 100
+    end.
+
+%% Hot path: one delta record + watermark ack, or a full
+%% snapshot when compaction is due / deltas are disabled.
+persist_message(D = #{app := A, class := C, id := I,
+                      state := S, epoch := Epoch},
+                Entry, AlarmId) ->
     case maps:get(fenced, D, false) of
         true -> {error, self_fenced};
         false ->
-            case application:get_env(nestd, cell_state_backend, term) of
-                sqlite ->
-                    case nestd_fleet:write_state_guarded_app(
-                           A, C, I, maps:get(epoch, D, 0), S) of
-                        {ok, _} ->
-                            {ok, _} = nestd_cell_state:save(
-                                        sqlite_path(), key(A, C, I), S),
-                            ok;
-                        {error, _} = E -> E
-                    end;
-                _ ->
-                    case nestd_fleet:write_state_guarded_app(
-                           A, C, I, maps:get(epoch, D, 0), S) of
-                        {ok, _} ->
-                            %% Plain mirror for peek/legacy readers,
-                            %% only after the guarded write landed.
-                            {ok, _} = nestd_store:put(key(A, C, I), S),
-                            ok;
+            CompactAfter = delta_compact_after(),
+            Since = maps:get(deltas_since, D, 0),
+            case CompactAfter =:= 0 orelse
+                 Since + 1 >= CompactAfter of
+                true -> persist_snapshot(D);
+                false ->
+                    Count = maps:get(count, S),
+                    Rec = #{v => 1, epoch => Epoch,
+                            count => Count, entry => Entry,
+                            alarm => AlarmId,
+                            prev => maps:get(last_sha, D, <<>>)},
+                    Sha = crypto:hash(sha256,
+                                      term_to_binary(Rec)),
+                    Wm = {nestd_wm, Epoch,
+                          maps:get(snap_sha, D, <<>>),
+                          maps:get(snap_count, D, 0), Count, Sha},
+                    case nestd_fleet:write_delta_guarded_app(
+                           A, C, I, Epoch, Count,
+                           {nestd_delta, Rec, Sha}, Wm) of
+                        ok ->
+                            {ok, D#{deltas_since := Since + 1,
+                                    last_sha := Sha}};
                         {error, _} = E -> E
                     end
             end
+    end.
+
+%% Full snapshot: guarded epoch state + mirror/sqlite copy,
+%% then best-effort deletion of the deltas it covers.
+persist_snapshot(D = #{app := A, class := C, id := I,
+                       state := S}) ->
+    case maps:get(fenced, D, false) of
+        true -> {error, self_fenced};
+        false ->
+            Epoch = maps:get(epoch, D, 0),
+            case nestd_fleet:write_state_guarded_app(
+                   A, C, I, Epoch, S) of
+                {ok, _} ->
+                    case snapshot_copy(A, C, I, Epoch, S) of
+                        ok ->
+                            cleanup_deltas(D),
+                            Sha = crypto:hash(
+                                    sha256, term_to_binary(S)),
+                            {ok, D#{snap_count =>
+                                        maps:get(count, S, 0),
+                                    snap_sha => Sha,
+                                    last_sha => Sha,
+                                    deltas_since => 0,
+                                    prev_delta => none}};
+                        {error, _} = E -> E
+                    end;
+                {error, _} = E -> E
+            end
+    end.
+
+snapshot_copy(A, C, I, Epoch, S) ->
+    case application:get_env(nestd, cell_state_backend, term) of
+        sqlite ->
+            %% Bare state, as before: the loader matches it
+            %% to the watermark by hash to apply deltas.
+            _ = Epoch,
+            case nestd_cell_state:save(
+                   sqlite_path(), key(A, C, I), S) of
+                {ok, _} -> ok;
+                {error, _} = E -> E
+            end;
+        _ ->
+            %% Plain mirror for peek/legacy readers, only
+            %% after the guarded write landed.
+            case nestd_store:put(key(A, C, I), S) of
+                {ok, _} -> ok;
+                {error, _} = E -> E
+            end
+    end.
+
+cleanup_deltas(D = #{app := A, class := C, id := I}) ->
+    Epoch = maps:get(epoch, D, 0),
+    Snap = maps:get(snap_count, D, 0),
+    Since = maps:get(deltas_since, D, 0),
+    _ = nestd_fleet:delete_deltas_app(A, C, I, Epoch,
+                                      {Snap + 1, Snap + Since}),
+    case maps:get(prev_delta, D, none) of
+        {PEpoch, PSnap, PAcked} ->
+            _ = nestd_fleet:delete_deltas_app(
+                  A, C, I, PEpoch, {PSnap + 1, PAcked}),
+            ok;
+        none -> ok
     end.
 
 schedule_renew() ->
@@ -510,6 +792,11 @@ code_change(_OldVsn, StateName, D, _Extra) when is_map(D) ->
             state => S,
             idle => maps:get(idle, D,
                              application:get_env(nestd, idle_ms, 60000)),
+            snap_count => maps:get(snap_count, D, 0),
+            snap_sha => maps:get(snap_sha, D, <<>>),
+            last_sha => maps:get(last_sha, D, <<>>),
+            deltas_since => maps:get(deltas_since, D, 0),
+            prev_delta => maps:get(prev_delta, D, none),
             version => 2},
     {ok, StateName, D2};
 code_change(_OldVsn, StateName, D, _Extra) ->
@@ -517,8 +804,7 @@ code_change(_OldVsn, StateName, D, _Extra) ->
 
 terminate(_Reason, _State, D) when is_map(D) ->
     case maps:is_key(state, D) of
-        true -> persist(D);
+        true -> _ = persist_snapshot(D), ok;
         false -> ok
-    end,
-    ok;
+    end;
 terminate(_Reason, _State, _D) -> ok.
